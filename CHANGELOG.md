@@ -10,6 +10,20 @@
 
 - Each pane is drawn from its own camera's images: the right pane runs at its camera's rate whatever the left camera is doing. A camera that was frozen and then moved to the right pane keeps showing its held frame.
 
+## 2026-11-29: Split view keeps the cameras in place; Draw region works on both panes
+
+### Previous state
+
+- In split view, clicking the right-hand pane made its camera the displayed one, so the two cameras swapped places.
+- That swap also turned **Draw region** off, so a region could not be drawn on the right-hand camera, and a click there while drawing lost the corners already placed.
+- The right-hand pane did not show its camera's saved region.
+
+### Current state
+
+- Clicking either pane never moves the cameras. To give the controls to the other camera, pick it in the camera drop-down.
+- With **Draw region** on in split view, click the corners on either camera's pane and press **Apply**: the region is saved to that camera. A click on the other pane starts the region over there. The note under the buttons names the camera and counts the corners.
+- Each pane shows its own camera's saved region.
+
 ## 2026-11-29 — Two cameras: split view on its own, view buttons for each camera
 
 ### Previous state
