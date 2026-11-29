@@ -1,10 +1,12 @@
 """The processing many engine checks were written for: no default noise pipeline.
 
-The default Settings average camera frames before the difference, average
-16 frames into an automatic reference and run the Oriented speckle filter.
-Checks of one mechanism (one-frame references, difference averaging, the
-speckle filter widths) turn those off with CLASSIC_PIPELINE, so they test
-exactly what they name; test_noise_pipeline checks the defaults themselves.
+The default Settings now start with processing off (Average N 1, a
+one-frame reference, no speckle filter, Fixed gain), but still average
+camera frames first, capture the reference automatically and name the
+Oriented filter. Checks of one mechanism (one-frame references, difference
+averaging, the speckle filter widths) pin those with CLASSIC_PIPELINE, so
+they test exactly what they name; a check of Auto stretch passes
+scale_range=True. test_noise_pipeline checks the defaults themselves.
 """
 
 from espi_live.engine import Settings

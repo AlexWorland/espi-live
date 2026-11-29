@@ -154,11 +154,12 @@ class ReferenceHelperTests(unittest.TestCase):
         Returns: None.
         """
         diff = np.tile(np.arange(0, 6, dtype=np.uint8), (64, 16))
-        image, levels = finish_difference(diff, classic_settings())
+        stretch = classic_settings(scale_range=True)  # Auto stretch (default: Fixed gain)
+        image, levels = finish_difference(diff, stretch)
         self.assertEqual(levels, (0, 5, 0, 255))
         self.assertEqual(int(image.max()), 255)
         image, levels = finish_difference(
-            flat(3), classic_settings())
+            flat(3), stretch)
         self.assertEqual(levels, (3, 3, 0, 0))
         raw = classic_settings(scale_range=False, difference_gain=1.0, invert=True)
         image, levels = finish_difference(diff, raw)
@@ -192,9 +193,9 @@ class ReferenceHelperTests(unittest.TestCase):
         ranges = RangeTracker()
         loud = np.full((8, 8), 100, np.uint8)
         loud[0, 0] = 0
-        finish_difference(loud, classic_settings(steady_range_s=10.0), ranges=ranges, now=0.0)
-        _, levels = finish_difference(
-            diff, classic_settings(steady_range_s=10.0), ranges=ranges, now=0.1)
+        steady = classic_settings(scale_range=True, steady_range_s=10.0)
+        finish_difference(loud, steady, ranges=ranges, now=0.0)
+        _, levels = finish_difference(diff, steady, ranges=ranges, now=0.1)
         self.assertGreater(levels[1], 5)  # the range shrinks only slowly
 
     def test_range_text(self):

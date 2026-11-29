@@ -60,8 +60,10 @@ class SummaryTests(unittest.TestCase):
         plain = diagnostics.settings_summary(classic_settings())
         self.assertIn("mode=Raw frames_back=1", plain)
         self.assertIn("outlier_filter=off", plain)
-        self.assertIn("scaling=stretch clip 0%", plain)
+        self.assertIn("scaling=gain x42 exposure", plain)  # Fixed gain by default
         self.assertIn("noise_reduction=0", plain)
+        stretched = diagnostics.settings_summary(classic_settings(scale_range=True))
+        self.assertIn("scaling=stretch clip 0%", stretched)
         self.assertIn("average=1 block", plain)
         self.assertIn("smoothing=off", plain)
         self.assertIn("exposure=8000us gain=0dB fps=30", plain)
@@ -80,9 +82,13 @@ class SummaryTests(unittest.TestCase):
         self.assertNotIn("clahe", busy)
         self.assertNotIn("phase=", busy)
         self.assertIn("ref_frames=1 ", plain)
-        default = diagnostics.settings_summary(Settings())
-        self.assertIn("average=4 camera-frames-first", default)
-        self.assertIn("ref_frames=16 smoothing=Oriented 11", default)
+        default = diagnostics.settings_summary(Settings())  # processing off
+        self.assertIn("average=1 camera-frames-first", default)
+        self.assertIn("ref_frames=1 smoothing=off scaling=gain x42", default)
+        pipeline = diagnostics.settings_summary(Settings(average=4, ref_frames=16,
+                                                         smoothing=11))
+        self.assertIn("average=4 camera-frames-first", pipeline)
+        self.assertIn("ref_frames=16 smoothing=Oriented 11", pipeline)
         phase = diagnostics.settings_summary(Settings(mode="Phase"))
         self.assertIn("phase=5-step filter=9px settle=2 exposure", phase)
 
