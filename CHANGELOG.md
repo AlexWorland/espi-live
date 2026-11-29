@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-11-29 — Python 3.12 on the camera PC, installed by the setup itself
+
+### Previous state
+
+- The Windows build and camera PC ran Python 3.10 with Spinnaker SDK 4.2. NumPy, OpenCV and PySide6 were installed unpinned there, so the build used whatever pip picked for 3.10 (NumPy 2.2), while the tests ran other, pinned versions on 3.12.
+- `SETUP AND START ESPI.bat` looked for Python 3.10 and, when it was missing, offered a winget install that needed a yes and a second run.
+
+### Current state
+
+- Windows uses Python 3.12 (the newest Python with a Windows PySpin wheel) and the Spinnaker SDK 4.4 PySpin wheel. Every package is pinned in `requirements.txt` to its newest release (NumPy 2.5.5, OpenCV 5.1.0.95, PySide6 6.12.0, cv2_enumerate_cameras 1.4.0, pyLabLib 1.4.3, nidaqmx 1.7.0), and the Windows build, the update tests and the test job all install that same set.
+- The setup script checks for Python 3.12 x64 at every start. When it is missing it lists the installed Pythons and installs 3.12 by itself for the current user (winget, or else python.org's 3.12.10 installer, checked against its SHA-256 and run silently), then carries on in the same run. Only if both fail does it tell you to install Python yourself and open the download page. It also installs the pinned package versions when an installed one differs.
+- A camera PC that ran SDK 4.2 needs the SDK 4.4 installer once; the setup offers it when PySpin does not import.
+
 ## 2026-11-29 — Every launch starts with processing off; Reset all controls
 
 ### Previous state

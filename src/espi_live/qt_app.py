@@ -8179,7 +8179,8 @@ class MainWindow(QMainWindow):
         """After a demo channel switched to a camera, list the real cameras.
 
         Other synthetic cameras are stopped and removed; the other detected
-        cameras are added with processing off.
+        cameras are added, and a second one that can stream alongside this
+        one starts for split view (_start_second_camera).
 
         Args: channel is the channel that went live; cameras is the list of
             CameraInfo the engine found (may be empty).

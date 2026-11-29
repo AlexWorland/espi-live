@@ -3,10 +3,11 @@ setlocal enabledelayedexpansion
 
 set "SCRIPT_NAME=%~nx0"
 set "EXIT_CODE=0"
-set "DEFAULT_PY_DIR=C:\\Python310\\PySpin"
-set "PYTHON_CMD=py -3.10"
+set "DEFAULT_PY_DIR=C:\\Python312\\PySpin"
+set "PYTHON_CMD=py -3.12-64"
 for %%I in ("%~dp0..\..") do set "REPO_ROOT=%%~fI\"
-set "WHEEL_FILE=%REPO_ROOT%third_party\flir-spinnaker-4.2\python-wheel\spinnaker_python-4.2.0.88-cp310-cp310-win_amd64.whl"
+set "WHEEL_FILE=%REPO_ROOT%third_party\spinnaker-4.4\spinnaker_python-*-cp312-cp312-win_amd64.whl"
+for %%W in ("%WHEEL_FILE%") do set "WHEEL_FILE=%%~fW"
 set "PAUSE_AT_END=1"
 set "TARGET_PY_DIR=%DEFAULT_PY_DIR%"
 
@@ -52,7 +53,7 @@ echo Ensures the Spinnaker/PySpin environment is ready.
 echo.
 echo Usage: %SCRIPT_NAME% [--dir PATH] [--python EXE] [--wheel FILE] [--no-pause]
 echo.
-echo   --dir PATH      Directory that contains python.exe and the wheel (default: %DEFAULT_PY_DIR%)
+echo   --dir PATH      Directory to run from (default: %DEFAULT_PY_DIR% when it exists)
 echo   --python EXE    Python executable to run the pip commands (default: %PYTHON_CMD%)
 echo   --wheel FILE    Path to the PySpin wheel (default: bundled wheel)
 echo   --no-pause      Do not pause when the script finishes.
@@ -68,8 +69,8 @@ exit /b 64
 :run
 if not exist "%TARGET_PY_DIR%" (
     echo.
-    echo [ERROR] Could not find directory: %TARGET_PY_DIR%
-    goto fail
+    echo [INFO] %TARGET_PY_DIR% does not exist; running from %CD%.
+    set "TARGET_PY_DIR=%CD%"
 )
 pushd "%TARGET_PY_DIR%" >nul 2>&1
 if %errorlevel% neq 0 (
@@ -81,8 +82,9 @@ if %errorlevel% neq 0 (
 echo.
 echo [INFO] Using python command: %PYTHON_CMD%
 call :run_cmd "%PYTHON_CMD% -m ensurepip" || goto fail
-call :run_cmd "%PYTHON_CMD% -m pip install --upgrade pip numpy matplotlib" || goto fail
-call :run_cmd "%PYTHON_CMD% -m pip install Pillow==9.2.0" || goto fail
+REM The app's pinned packages, plus what the FLIR examples use.
+call :run_cmd "%PYTHON_CMD% -m pip install --upgrade pip" || goto fail
+call :run_cmd "%PYTHON_CMD% -m pip install -r ""%REPO_ROOT%requirements.txt"" matplotlib==3.11.2 Pillow==13.0.0" || goto fail
 
 if not exist "%WHEEL_FILE%" (
     echo.

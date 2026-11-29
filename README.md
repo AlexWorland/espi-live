@@ -14,7 +14,7 @@ The analog **Sony XC-ST50** works too, through a **Hauppauge USB-Live2** capture
 # Any machine (no camera or PySpin needed): synthetic video
 ./run.sh --demo
 
-# Camera PC (Windows, Python 3.10 with PySpin): double-click
+# Camera PC (Windows, Python 3.12 with PySpin; the setup installs Python): double-click
 scripts/windows/SETUP AND START ESPI.bat
 ```
 
@@ -22,7 +22,7 @@ Headless batch run (no window, no Qt): `PYTHONPATH=src python -m espi_live --hea
 
 Remote control of the windowed app (on by default): while it runs it serves a small API on `http://127.0.0.1:8364/` (loopback only; the next free ports are tried when that one is busy), and `PYTHONPATH=src python -m espi_live control status|get|set|run|log|daq|update` queries and drives the running instance from the terminal (`control update` shows the update state; `control update check|download|install|restart` checks for, downloads, or installs a newer build and restarts into it, refused while a recording runs; `GET /update` and `POST /update` do the same over HTTP) — see [Remote control from the terminal](#remote-control-from-the-terminal).
 
-Manually: `PYTHONPATH=src python -m espi_live [--demo]` (on Windows, `set PYTHONPATH=src` first). Run it with an interpreter that has the packages in `requirements.txt` (OpenCV, NumPy, PySide6); the camera runtime also needs PySpin, normally `C:\Python310\PySpin\python.exe`. PySide6 is required; without it the app exits with a message. `python -m espi_live --check` loads everything without opening a window; `python -m unittest discover -s tests` runs the camera-free tests (both with `PYTHONPATH=src`). `python scripts/run_tests.py` runs the same tests in parallel, one worker process per CPU core (about 3x faster), and applies the coverage gate below (`--no-coverage` skips it, `-j N` sets the worker count). For line coverage (kept at 100%), `pip install coverage`, then `QT_QPA_PLATFORM=offscreen python -m coverage run -m unittest discover -s tests` and `python -m coverage report`.
+Manually: `PYTHONPATH=src python -m espi_live [--demo]` (on Windows, `set PYTHONPATH=src` first). Run it with an interpreter that has the packages in `requirements.txt` (OpenCV, NumPy, PySide6); the camera runtime also needs PySpin (Spinnaker SDK 4.4) in a Python 3.12 x64, the newest Python FLIR builds a Windows PySpin wheel for. PySide6 is required; without it the app exits with a message. `python -m espi_live --check` loads everything without opening a window; `python -m unittest discover -s tests` runs the camera-free tests (both with `PYTHONPATH=src`). `python scripts/run_tests.py` runs the same tests in parallel, one worker process per CPU core (about 3x faster), and applies the coverage gate below (`--no-coverage` skips it, `-j N` sets the worker count). For line coverage (kept at 100%), `pip install coverage`, then `QT_QPA_PLATFORM=offscreen python -m coverage run -m unittest discover -s tests` and `python -m coverage report`.
 
 The normal suite includes updater integration tests with real Qt widgets, background workers, loopback HTTP and temporary installations. To also test native self-replacement, install `pyinstaller` and `certifi`, then run `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests/e2e -v`. This builds two disposable PyInstaller copies and tests startup and periodic discovery, manual checking, deferred restart and `--update`, including a healthy demo stream after restart and old-build cleanup. It uses no camera, SDK, GitHub credentials or external service; the only HTTP traffic is to a local fixture. The test-only launcher scripts supply build metadata, isolate settings and drive the real app; they are never included in release builds. Set `ESPI_TEST_ARTIFACTS` to a folder to retain process events and logs. The **Update end-to-end tests** workflow runs both the updater integration tests and the native tests on Windows for pull requests and as a release build gate. These tests cover native update mechanics, not camera-driver behavior or GitHub availability.
 
@@ -59,7 +59,7 @@ CHANGELOG.md  AGENTS.md  CLAUDE.md  requirements.txt  run.sh
 
 The FLIR Spinnaker SDK (installers, PySpin wheels, docs and official Examples) is not part of this public repository. Lab members with access clone the private SDK repository into `third_party/`, where the scripts and docs expect it: `git clone git@github.com:AlexWorland/espi-live-sdk.git third_party`.
 
-`.venv` (Python 3.14, the packages in `requirements.txt`) is only for camera-free work on a Mac. There is no macOS PySpin wheel, so the camera path runs only on the Windows camera PC (SDK 4.2).
+`.venv` (Python 3.14, the packages in `requirements.txt`) is only for camera-free work on a Mac. There is no macOS PySpin wheel, so the camera path runs only on the Windows camera PC (SDK 4.4, Python 3.12).
 
 ## Prebuilt binaries
 
@@ -79,7 +79,7 @@ Publishing the draft by hand (**Releases** > the draft > **Edit** > **Publish re
 
 | File | Camera support |
 |------|----------------|
-| `espi-live-windows-x64.zip` | PySpin 4.2 bundled (Python 3.10 build) |
+| `espi-live-windows-x64.zip` | PySpin 4.4 bundled (Python 3.12 build) |
 
 Only the Windows build is made: the Linux and macOS builds (and their native update tests) are disabled because those platforms are not functional yet. Restore them from git history when they are.
 
@@ -247,7 +247,9 @@ The port is written to `output/control.json`, and the client reads it (falling b
 
 ## Camera-PC setup
 
-Double-click `scripts/windows/SETUP AND START ESPI.bat`. It checks for Python 3.10, OpenCV, NumPy, PySide6, pyLabLib and nidaqmx (for the NI DAQ outputs), PySpin and the FLIR Spinnaker SDK, and asks before installing or launching anything. After it installs or repairs a dependency, close any installers and run the same file once more; a clean validation run launches the app. The individual helpers (`install_spinnaker_sdk.bat`, `install_pyspin.bat`, `run_pyspin_example.bat`) remain for troubleshooting. Point VS Code at the Python 3.10 interpreter that contains PySpin.
+Double-click `scripts/windows/SETUP AND START ESPI.bat`. It first looks for Python 3.12 x64 (in the usual install folders and through the `py` launcher). When it is missing, it lists the Pythons the PC has and installs 3.12 by itself for the current user, without administrator rights: with winget when it is available, otherwise by downloading python.org's 3.12.10 installer, checking its SHA-256 and running it silently. Only if both fail does it ask you to install Python yourself, and it opens the download page. It then checks OpenCV, NumPy, PySide6, pyLabLib and nidaqmx (for the NI DAQ outputs) against the versions pinned in `requirements.txt`, plus PySpin and the FLIR Spinnaker SDK 4.4, and asks before installing any of those. After it installs or repairs a dependency, close any installers and run the same file once more; a clean validation run launches the app. The individual helpers (`install_spinnaker_sdk.bat`, `install_pyspin.bat`, `run_pyspin_example.bat`) remain for troubleshooting. Point VS Code at the Python 3.12 interpreter that contains PySpin.
+
+Python 3.12 is the newest Python with a Windows PySpin wheel (Spinnaker 4.4 supports 3.10 and 3.12), and the PySpin wheel must match the installed Spinnaker SDK. So a camera PC that ran SDK 4.2 needs the SDK 4.4 installer (the setup offers it when PySpin does not import). The SDK files live in `third_party/spinnaker-4.4/`: the Windows installer (`SpinnakerSDK_FULL_<version>_x64.exe`, or a `.zip` holding it) and the `spinnaker_python-<version>-cp312-cp312-win_amd64.whl` wheel.
 
 ## Other variants
 

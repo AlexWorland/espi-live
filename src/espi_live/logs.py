@@ -123,7 +123,7 @@ def library_versions():
     PySpin or Qt as a side effect.
 
     Args: None.
-    Returns: A list such as ["Python 3.10.11", "NumPy 2.2.6", "OpenCV 4.11.0"].
+    Returns: A list such as ["Python 3.12.10", "NumPy 2.5.5", "OpenCV 5.1.0"].
     """
     versions = [f"Python {platform.python_version()}"]
     for module, name in (("numpy", "NumPy"), ("cv2", "OpenCV"),

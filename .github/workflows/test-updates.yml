@@ -20,8 +20,8 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            python: "3.10"
-            dependencies: numpy opencv-python PySide6 cv2_enumerate_cameras==1.4.0
+            python: "3.12"
+            dependencies: -r requirements.txt
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,7 +29,7 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
       - name: Install dependencies
-        run: python -m pip install ${{ matrix.dependencies }} certifi pyinstaller
+        run: python -m pip install ${{ matrix.dependencies }} certifi==2026.11.20 pyinstaller==6.22.3
       - name: Test update integration
         env:
           PYTHONPATH: src
