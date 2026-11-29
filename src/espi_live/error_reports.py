@@ -65,7 +65,7 @@ IN_APP_FRAMES = 8
 OTHER_FRAMES = 3
 # List, dict and set comprehensions have their own frame before Python 3.12
 # (PEP 709 inlined them), so they are skipped to keep fingerprints the same
-# on the 3.10 and 3.12 builds.
+# on every Python (the builds run 3.12; older installs and checkouts, 3.10).
 INLINED_FRAMES = {"<listcomp>", "<dictcomp>", "<setcomp>"}
 REPORT_LABEL = "auto-error"
 BUG_LABEL = "bug"

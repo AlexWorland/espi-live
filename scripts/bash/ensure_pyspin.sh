@@ -2,9 +2,11 @@
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
-DEFAULT_PY_DIR='C:/Python310/PySpin'
-PYTHON_CMD='python3.10'
-WHEEL_FILE='spinnaker_python-4.2.0.88-cp310-cp310-win_amd64.whl'
+DEFAULT_PY_DIR='C:/Python312/PySpin'
+PYTHON_CMD='py -3.12-64'
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# The newest cp312 Windows wheel in the SDK 4.4 folder (a full path, so it works from any directory).
+WHEEL_FILE="$(find "$REPO_ROOT/third_party/spinnaker-4.4" -maxdepth 1 -name 'spinnaker_python-*-cp312-cp312-win_amd64.whl' 2>/dev/null | sort | tail -n 1 || true)"
 TARGET_PY_DIR="$DEFAULT_PY_DIR"
 PUSHED=0
 
@@ -14,9 +16,9 @@ Ensures the Spinnaker/PySpin environment is ready.
 
 Usage: $SCRIPT_NAME [--dir PATH] [--python EXE] [--wheel FILE]
 
-  --dir PATH      Directory that contains python.exe and the wheel (default: $DEFAULT_PY_DIR)
+  --dir PATH      Directory to run from (default: $DEFAULT_PY_DIR when it exists)
   --python EXE    Python executable to run the pip commands (default: $PYTHON_CMD)
-  --wheel FILE    Wheel filename relative to the directory (default: $WHEEL_FILE)
+  --wheel FILE    PySpin wheel, absolute or relative to the directory (default: the bundled SDK 4.4 cp312 wheel)
   -h, --help      Show this help message and exit.
 USAGE
 }
@@ -60,8 +62,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ ! -d "$TARGET_PY_DIR" ]]; then
-    err "Could not find directory: $TARGET_PY_DIR"
-    exit 1
+    echo "[INFO] $TARGET_PY_DIR does not exist; running from $PWD."
+    TARGET_PY_DIR="$PWD"
 fi
 
 if pushd "$TARGET_PY_DIR" >/dev/null; then
@@ -79,15 +81,21 @@ run_cmd() {
     "$@"
 }
 
-run_cmd "$PYTHON_CMD" -m ensurepip
-run_cmd "$PYTHON_CMD" -m pip install --upgrade pip numpy matplotlib
-run_cmd "$PYTHON_CMD" -m pip install Pillow==9.2.0
+# PYTHON_CMD may hold an option (py -3.12-64), so it is split on purpose.
+# shellcheck disable=SC2086
+run_cmd $PYTHON_CMD -m ensurepip
+# The app's pinned packages, plus what the FLIR examples use.
+# shellcheck disable=SC2086
+run_cmd $PYTHON_CMD -m pip install --upgrade pip
+# shellcheck disable=SC2086
+run_cmd $PYTHON_CMD -m pip install -r "$REPO_ROOT/requirements.txt" matplotlib==3.11.2 Pillow==13.0.0
 
-if [[ ! -f "$WHEEL_FILE" ]]; then
-    err "Wheel not found: $TARGET_PY_DIR/$WHEEL_FILE"
+if [[ -z "$WHEEL_FILE" || ! -f "$WHEEL_FILE" ]]; then
+    err "PySpin wheel not found: ${WHEEL_FILE:-$REPO_ROOT/third_party/spinnaker-4.4/spinnaker_python-*-cp312-cp312-win_amd64.whl}"
     exit 1
 fi
-run_cmd "$PYTHON_CMD" -m pip install "$WHEEL_FILE"
+# shellcheck disable=SC2086
+run_cmd $PYTHON_CMD -m pip install "$WHEEL_FILE"
 
 echo
 echo "[SUCCESS] PySpin installation commands completed."

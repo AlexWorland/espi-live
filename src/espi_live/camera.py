@@ -106,7 +106,7 @@ def read_library_version(system):
     """Read the Spinnaker SDK version from the System.
 
     Args: system is the PySpin System instance.
-    Returns: A string such as "4.2.0.88", or None when it cannot be read.
+    Returns: A string such as "4.4.0.246", or None when it cannot be read.
     """
     try:
         version = system.GetLibraryVersion()

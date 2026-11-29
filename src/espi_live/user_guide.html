@@ -611,9 +611,11 @@
       <section id="start-camera">
         <h3>With a camera <a class="anchor" href="#start-camera" aria-label="Link to With a camera">#</a></h3>
         <p>On the Windows camera PC, double-click
-          <code>scripts/windows/SETUP AND START ESPI.bat</code>. It checks
-          Python, OpenCV, NumPy, PySide6, PySpin and the Spinnaker SDK, asks
-          before installing anything, and launches the app
+          <code>scripts/windows/SETUP AND START ESPI.bat</code>. It checks for
+          Python 3.12 and installs it by itself when it is missing (with
+          winget, or else from python.org; if both fail it says where to get
+          it). It then checks OpenCV, NumPy, PySide6, PySpin and the Spinnaker
+          SDK 4.4, asks before installing any of them, and launches the app
           when validation passes. After an install, close any installers and run
           the same file again.</p>
         <p>On macOS or Linux, from a terminal in the project folder:</p>

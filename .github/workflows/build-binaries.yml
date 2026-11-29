@@ -226,14 +226,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Windows matches the camera PC: Python 3.10 + the SDK 4.2 PySpin wheel.
-          # numpy is unpinned because requirements.txt pins versions that need Python >= 3.11.
+          # Windows matches the camera PC: Python 3.12 + the SDK 4.4 PySpin wheel.
+          # 3.12 is the newest Python FLIR builds a Windows PySpin wheel for; the
+          # packages come pinned from requirements.txt, like the test job's.
           - name: windows-x64
             os: windows-latest
-            python: "3.10"
-            pip_deps: numpy opencv-python PySide6 cv2_enumerate_cameras==1.4.0 pylablib-lightweight==1.4.3 nidaqmx==1.7.0 certifi pyinstaller
+            python: "3.12"
+            pip_deps: -r requirements.txt certifi==2026.11.20 pyinstaller==6.22.3
             asset: espi-live-windows-x64.zip
-            sdk_files: flir-spinnaker-4.2/python-wheel/spinnaker_python-4.2.0.88-cp310-cp310-win_amd64.whl
+            sdk_files: spinnaker-4.4/spinnaker_python-*-cp312-cp312-win_amd64.whl
 
     steps:
       - uses: actions/checkout@v4
@@ -282,8 +283,7 @@ jobs:
         run: git lfs pull --include="$SDK_FILES"
 
       # Cache pip's downloads between runs. The key also covers the OS and
-      # Python version; Windows installs unpinned packages, so a new release
-      # of one is downloaded once and then cached too.
+      # Python version, and requirements.txt pins every package.
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -296,7 +296,8 @@ jobs:
 
       - name: Install PySpin
         shell: bash
-        run: python -m pip install third_party/flir-spinnaker-4.2/python-wheel/spinnaker_python-4.2.0.88-cp310-cp310-win_amd64.whl
+        # The glob matches the one cp312 Windows wheel in spinnaker-4.4/ (bash expands it).
+        run: python -m pip install third_party/spinnaker-4.4/spinnaker_python-*-cp312-cp312-win_amd64.whl
 
       # Fail here, not in the field, if the SDK did not install correctly.
       - name: Check PySpin imports
