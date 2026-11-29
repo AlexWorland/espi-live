@@ -816,13 +816,14 @@ class PhaseWindowTests(DaqWindowTestCase):
         FakeSettings.store[qt_app.DAQ_SETTINGS_KEY] = json.dumps(settings.to_dict())
         return settings
 
-    def test_startup_reconnects_the_saved_piezo_and_opens_the_phase_view(self):
-        """A saved device with a piezo connects at startup and selects Phase.
+    def test_startup_reconnects_the_saved_piezo_without_changing_the_mode(self):
+        """A saved device with a piezo connects at startup and leaves the view mode alone.
 
         Args: None.
         Returns: None.
         """
         w = self.window
+        mode_before = self.engine.settings().mode
         self.assertFalse(w.phase_mode_action.isVisible())
         self.assertFalse(w.calibrate_phase_button.isEnabled())
         self.assertIn("not connected", w.phase_state.text())
@@ -841,12 +842,12 @@ class PhaseWindowTests(DaqWindowTestCase):
         self.assertIs(self.engine.phase_stepper, stepper)
         self.assertFalse(stepper.simulated)
         self.assertFalse(stepper.settings.generator_on)  # all outputs are at 0 V now
-        self.assertEqual(self.engine.settings().mode, "Phase")
+        self.assertEqual(self.engine.settings().mode, mode_before)  # never switched
         self.assertTrue(w.phase_mode_action.isVisible())
         self.assertTrue(w.calibrate_phase_button.isEnabled())
         self.assertIn("AO 1, from 0.2 V in steps of 0.06 V.", w.phase_state.text())
         self.assertNotIn("Simulated", w.phase_state.text())
-        self.assertTrue(self.log.has("Phase view on (phase-shifting ESPI)"))
+        self.assertTrue(self.log.has("Phase view available"))
         w.poll_daq()  # nothing waiting: returns quietly
 
     def test_startup_leaves_what_it_cannot_use(self):
@@ -902,7 +903,7 @@ class PhaseWindowTests(DaqWindowTestCase):
         self.assertIsNone(self.window.phase_stepper)
 
     def test_apply_attaches_the_piezo_and_zero_takes_it_away(self):
-        """Apply with a piezo gives the Phase view a stepper; 0 V removes it.
+        """Apply with a piezo gives the Phase view a stepper (mode untouched); 0 V removes it.
 
         Args: None.
         Returns: None.
@@ -910,7 +911,7 @@ class PhaseWindowTests(DaqWindowTestCase):
         dialog = self.open_dialog()
         dialog.apply()  # the defaults assign the piezo to AO 1
         self.settle(dialog, lambda: self.window.phase_stepper is not None)
-        self.assertEqual(self.engine.settings().mode, "Phase")
+        self.assertNotEqual(self.engine.settings().mode, "Phase")  # never switched
         self.engine.update_settings(mode="Reference")  # moved away by hand
         dialog.apply()
         self.settle(dialog, lambda: self.window.phase_stepper is not None

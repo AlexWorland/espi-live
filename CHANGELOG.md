@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-11-29 — Assigning the piezo no longer switches the view mode
+
+### Previous state
+
+- When the NI DAQ piezo driver attached to the displayed camera (at startup, from the DAQ window's Apply, or through the control server's `attach`), the camera was switched to the Phase view.
+
+### Current state
+
+- Attaching the piezo leaves the view mode as it is (Raw, Previous, Reference or Phase). The Phase view button appears and the log says `Phase view available`; choose **Phase** yourself. The control server's `attach` reply reports the camera's actual mode. **Calibrate phase step** still opens the Phase view, since it measures there, and the headless `phase_attach` command still does too.
+
 ## 2026-11-29 — Python 3.12 on the camera PC, installed by the setup itself
 
 ### Previous state
