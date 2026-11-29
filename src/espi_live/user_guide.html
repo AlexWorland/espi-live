@@ -589,8 +589,9 @@
         <li>Stay in <a href="#view">Raw</a> view and position and focus the
           specimen.</li>
         <li>Adjust <a href="#camera">Exposure</a> so the image is bright but not
-          washed out. Use <strong>Gain</strong> only when exposure is not
-          enough.</li>
+          washed out, or press <strong>Auto exposure</strong> to have every
+          processing camera set it. Use <strong>Gain</strong> only when exposure
+          is not enough.</li>
         <li>Switch to <strong>Reference</strong> and press <kbd>F</kbd> (or
           <strong>Set reference</strong>) with the specimen in its resting
           state. <a href="#op-reference">Detailed steps</a>.</li>
@@ -910,6 +911,19 @@ python -m espi_live</code></pre>
           <li><strong>Requested FPS</strong> — the frame rate you ask the camera
             for. The default is 30 fps. The camera may deliver less if exposure,
             USB bandwidth or the camera's own limits prevent it.</li>
+          <li><strong>Auto exposure</strong> — sets exposure, and gain only if
+            needed, on every camera that is processing, from each camera's own
+            image. It lengthens or shortens exposure until the brightest 1 % of
+            pixels (inside the drawn region, when one is drawn) sit near 80 % of
+            full scale, so at most about 1 % of the speckle clips. Gain is raised
+            only when exposure already fills the frame period, and the frame
+            rate never changes. It takes about a second; the sliders follow
+            along, and the status bar and log give the result. A camera's
+            built-in auto exposure aims the <em>average</em> at mid-grey, which
+            clips many of the bright speckles (fully developed speckle has a
+            long bright tail), so this one meters the bright end instead.
+            Analog cameras behind a capture device, whose exposure is set on the
+            camera, and cameras that are not processing are skipped.</li>
           <li><strong>Simulated object</strong> — demo cameras only: what the
             simulated drumhead does (Still, Slow deformation, Vibration or
             Follow DAQ; see <a href="#start-demo">demo mode</a>). Saved with
@@ -2229,6 +2243,9 @@ python -m espi_live</code></pre>
         <ol>
           <li>Watch the <strong>Applied</strong> line under the camera
             controls.</li>
+          <li>Set up the object and beams as for the measurement, stay in
+            <strong>Raw</strong> view and press <strong>Auto exposure</strong>
+            for a starting point on every camera, or set it by hand:</li>
           <li>Increase <strong>Exposure</strong> for a brighter image and better
             signal-to-noise ratio, at the cost of motion blur and a lower
             maximum frame rate.</li>
@@ -2398,7 +2415,7 @@ PYTHONPATH=src python -m espi_live control log --lines 100        # the run log'
         <code>title</code> and <code>notes</code>; a frozen display saves its
         held frame), <code>reference</code>,
         <code>reset_previous</code>, <code>reset_average</code>,
-        <code>switch_live</code>, <code>display</code>,
+        <code>auto_exposure</code>, <code>switch_live</code>, <code>display</code>,
         <code>processing_on</code> and <code>processing_off</code>. Use
         <code>--camera</code> to point at a camera other than the displayed
         one, by index, serial or label, and <code>--json</code> for raw

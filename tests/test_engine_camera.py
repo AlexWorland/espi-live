@@ -1235,3 +1235,57 @@ class IPhoneEngineTests(CameraEngineCase):
         engine_.camera = types.SimpleNamespace()  # a FLIR or capture session
         engine_._camera_command({"refocus": True})
         engine_.camera = None
+
+
+class AutoExposureEngineTests(CameraEngineCase):
+    """Auto exposure on the worker: a fake FLIR whose brightness follows its nodes."""
+
+    def test_flir_camera_settles_and_writes_the_nodes(self):
+        """A dim camera's exposure is raised through the node map until on target.
+
+        Args: None.
+        Returns: None.
+        """
+        nodes = self.cam.nodemap.nodes
+        scene = np.random.default_rng(5).exponential(20.0, (48, 64))
+
+        def linear():
+            """Render the scene at the camera's current exposure and gain.
+
+            Args: None.
+            Returns: A FakeImage.
+            """
+            scale = nodes["ExposureTime"].value / 8000.0 * 10 ** (nodes["Gain"].value / 20)
+            return FakeImage(np.clip(scene * scale, 0, 255).astype(np.uint8))
+        self.cam.frame_source = linear
+        self.engine.update_settings(exposure_us=2000.0)
+        self.engine.open_camera()
+        self.engine.start()
+        self.assertTrue(wait_until(lambda: self.engine.latest_packet() is not None))
+        self.engine.request("auto_exposure")
+        steps = []
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (steps and steps[-1].done):
+            steps.append(self.wait_event("auto_exposure", 10))
+        self.assertTrue(steps[-1].ok, steps[-1].message)
+        self.assertFalse(steps[0].done)
+        self.assertGreater(nodes["ExposureTime"].value, 2000.0)
+        self.assertEqual(nodes["ExposureTime"].value, steps[-1].exposure_us)
+        self.assertEqual(self.engine.settings().exposure_us, steps[-1].exposure_us)
+        self.assertTrue(self.log.has("Auto exposure done"))
+        self.assertTrue(self.log.has("1 % of pixels sit near 80 %"))
+
+    def test_camera_without_exposure_control_is_reported(self):
+        """A source with no ExposureTime limit gets a finished, failed step at once.
+
+        Args: None.
+        Returns: None.
+        """
+        self.engine.camera = types.SimpleNamespace(limits=lambda: {})
+        self.engine._start_auto_exposure()
+        self.engine.camera = None
+        step = self.wait_event("auto_exposure")
+        self.assertTrue(step.done)
+        self.assertFalse(step.ok)
+        self.assertIsNone(self.engine._auto_exposure)
+        self.assertTrue(self.log.has("Auto exposure unavailable"))

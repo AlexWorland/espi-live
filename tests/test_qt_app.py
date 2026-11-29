@@ -41,6 +41,7 @@ from fake_iphone import commands, lens_socket, phone_socket
 from fake_pyspin import FakeCamera, FakeSystem, make_pyspin
 from espi_live.camera import CameraInfo
 from espi_live.camera_models import CameraIdentity
+from espi_live.auto_exposure import AutoExposureStep
 from espi_live.channels import Channel, demo_channels
 from espi_live.engine import ComparePacket, Engine, FramePacket
 from espi_live.pixel_square import SquarePacket
@@ -3904,6 +3905,61 @@ class MultiCameraTests(unittest.TestCase):
         self.window.close()
         self.assertTrue(all(engine._stop.is_set() for engine in engines))
         self.assertTrue(self.window.wait_for_engines(5.0))
+
+    def test_auto_exposure_button_runs_on_every_processing_camera(self):
+        """The button asks each processing camera's engine and names the skipped ones.
+
+        Args: None.
+        Returns: None.
+        """
+        window = self.window
+        active = [channel for channel in self.channels if channel.active]
+        self.assertTrue(active)
+        patches = [mock.patch.object(channel.engine, "request") for channel in active]
+        requests = [patcher.start() for patcher in patches]
+        for patcher in patches:
+            self.addCleanup(patcher.stop)
+        window.auto_exposure_button.click()
+        for request in requests:
+            request.assert_called_once_with("auto_exposure")
+        message = window.statusBar().currentMessage()
+        self.assertIn("Auto exposure running on " + active[0].label, message)
+        idle = [channel for channel in self.channels if not channel.active]
+        self.assertIn("skipped: " + idle[0].label, message)
+        self.assertTrue(self.log.has("Auto exposure running on"))
+        with mock.patch.object(window, "channels", []):
+            window.auto_exposure_all()
+        self.assertEqual(window.statusBar().currentMessage(),
+                         "Auto exposure: no camera is processing.")
+        with mock.patch.object(window, "channels", active):
+            window.auto_exposure_all()
+        self.assertNotIn("skipped", window.statusBar().currentMessage())
+        self.assertFalse(window.auto_exposure_button.toolTip() == "")
+
+    def test_auto_exposure_steps_move_only_the_displayed_sliders(self):
+        """A step moves the shown camera's sliders without echoing them back;
+        another camera's final step only reports in the status bar.
+
+        Args: None.
+        Returns: None.
+        """
+        window = self.window
+        current = window.current
+        other = next(channel for channel in self.channels if channel is not current)
+        with mock.patch.object(current.engine, "update_settings") as update:
+            window._handle_event(current, "auto_exposure", AutoExposureStep(
+                4321.0, 2.5, 180.0, 0.0, False, False, "Auto exposure: 4321 µs"))
+            update.assert_not_called()
+        self.assertEqual(window.exposure.value(), 4321.0)
+        self.assertAlmostEqual(window.gain.value(), 2.5)
+        window._handle_event(current, "auto_exposure", AutoExposureStep(
+            4321.0, 2.5, 204.0, 0.0, True, True, "Auto exposure done: 4321 µs"))
+        self.assertIn("Auto exposure done: 4321 µs", window.statusBar().currentMessage())
+        window._handle_event(other, "auto_exposure", AutoExposureStep(
+            9000.0, 0.0, 30.0, 0.0, True, False, "Auto exposure stopped: too dark"))
+        self.assertEqual(window.exposure.value(), 4321.0)
+        self.assertEqual(window.statusBar().currentMessage(),
+                         f"{other.label}: Auto exposure stopped: too dark")
 
 
 KEY1 = "profiles/demo/DEMO1"

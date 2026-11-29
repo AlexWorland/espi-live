@@ -673,6 +673,29 @@ class EngineDemoTests(unittest.TestCase):
         self.assertIn("refreshes every", self.engine.status()["hint"])
 
 
+    def test_auto_exposure_meters_the_region_of_the_demo_camera(self):
+        """The synthetic camera's exposure settles, metering only the drawn region.
+
+        Args: None.
+        Returns: None.
+        """
+        self.engine.update_settings(exposure_us=500.0, polygon=(
+            (0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)))
+        self.assertTrue(wait_until(lambda: self.engine.latest_packet() is not None))
+        self.engine.request("auto_exposure")
+        step = None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and (step is None or not step.done):
+            try:
+                kind, payload = self.engine.events.get(timeout=0.05)
+            except Exception:
+                continue
+            if kind == "auto_exposure":
+                step = payload
+        self.assertTrue(step.ok, step.message)
+        self.assertGreater(self.engine.settings().exposure_us, 500.0)
+        self.assertTrue(self.log.has("1 % of pixels in the region"))
+
 
 class SimulatedObjectEngineTests(EngineDemoTests):
     """The demo engine feeds its simulated source the object and the DAQ drive."""

@@ -393,6 +393,18 @@ RESET_CAMERA_TIP = (
     "Fixed gain) and clear its saved settings, after you confirm. Other "
     "cameras and saved presets do not change."
 )
+AUTO_EXPOSURE_TIP = (
+    "Set every processing camera's exposure from its own image, then return "
+    "the controls to you. Exposure is lengthened or shortened until the "
+    "brightest 1 % of pixels (inside the drawn region, when there is one) sit "
+    "near 80 % of full scale, so at most about 1 % of the speckle clips. Gain "
+    "is raised only when exposure already fills the frame period, and the "
+    "frame rate never changes. Takes about a second; analog cameras behind a "
+    "capture device are skipped. Unlike a camera's built-in auto exposure, "
+    "which aims the average brightness at mid-grey and clips many bright "
+    "speckles, this keeps the speckle unclipped. Run it in Raw view with the "
+    "object and beams set up as for the measurement."
+)
 RESET_ALL_TIP = (
     "Put every control of every connected camera back to its starting values "
     "(exposure 8000 µs, gain 0 dB, 30 fps on a FLIR camera, Raw view and "
@@ -2684,6 +2696,7 @@ PIEZO_SCALE_TEXT = ((daq.CALIBRATED, "Calibrated (Calibrate phase step)"),
                     (daq.MANUAL, "Manual (typed in)"))
 PHASE_STEP_TEXT = ((5, "5-step (Hariharan)"), (4, "4-step"))
 PHASE_MESSAGE_MS = 10000  # how long phase-step notices stay in the status bar
+AUTO_EXPOSURE_MESSAGE_MS = 10000  # how long auto-exposure results stay there
 
 
 def daq_spin(minimum, maximum, decimals, suffix, step):
@@ -6445,6 +6458,10 @@ class MainWindow(QMainWindow):
         add(self.exposure, "Exposure", basic=True)
         add(self.gain, "Gain", basic=True)
         add(self.fps, "Requested FPS")
+        self.auto_exposure_button = QPushButton("Auto exposure")
+        set_tooltip(self.auto_exposure_button, AUTO_EXPOSURE_TIP)
+        self.auto_exposure_button.clicked.connect(self.auto_exposure_all)
+        add(self.auto_exposure_button, basic=True)
         self.simulated_object = WheelIgnoringComboBox()
         self.simulated_object.addItems(simulation.SIMULATED_OBJECTS)
         self.simulated_object.setCurrentText(s.demo_object)
@@ -7151,6 +7168,52 @@ class MainWindow(QMainWindow):
         self._refresh_camera_entries()
         self.log.write("All controls reset to defaults: "
                        + ", ".join(channel.label for channel in self.channels))
+
+    def auto_exposure_all(self):
+        """Start auto exposure on every camera that is processing.
+
+        Cameras that are connected but not processing have no frames to
+        meter, so they are skipped and named in the status bar.
+
+        Args: None.
+        Returns: None.
+        """
+        started = [channel for channel in self.channels
+                   if channel.active and channel.engine is not None]
+        skipped = [channel.label for channel in self.channels if channel not in started]
+        for channel in started:
+            channel.engine.request("auto_exposure")
+        if not started:
+            message = "Auto exposure: no camera is processing."
+        else:
+            message = ("Auto exposure running on "
+                       + ", ".join(channel.label for channel in started)
+                       + (f" (not processing, skipped: {', '.join(skipped)})"
+                          if skipped else "") + "…")
+        self.statusBar().showMessage(message, AUTO_EXPOSURE_MESSAGE_MS)
+        self.log.write(message)
+
+    def _auto_exposure_step(self, channel, step, name):
+        """Follow one auto-exposure decision of a camera's engine.
+
+        The engine already holds the new exposure and gain; the displayed
+        camera's sliders are moved to match without sending the values
+        back, so a later step is never undone by an earlier one.
+
+        Args: channel is the Channel whose engine decided; step is an
+            auto_exposure.AutoExposureStep; name is the camera prefix used
+            in status-bar messages ("" with one camera).
+        Returns: None; the final step's result is shown in the status bar.
+        """
+        if channel is self.current:
+            for widget, value in ((self.exposure, step.exposure_us),
+                                  (self.gain, step.gain_db)):
+                if abs(widget.value() - value) > widget.step / 2:
+                    widget.blockSignals(True)
+                    widget.set_value(value)
+                    widget.blockSignals(False)
+        if step.done:
+            self.statusBar().showMessage(f"{name}{step.message}", AUTO_EXPOSURE_MESSAGE_MS)
 
     def _track_profiles(self):
         """Count every camera's settings now in force as saved.
@@ -10507,6 +10570,8 @@ class MainWindow(QMainWindow):
                 self._apply_limits(payload)
         elif kind == "camera_settings":
             self._phone_settings_changed(channel, payload)
+        elif kind == "auto_exposure":
+            self._auto_exposure_step(channel, payload, name)
         elif kind == "noise_calibrated" and displayed:
             self.min_range.set_value(payload)
         elif kind == "phase_calibrated":
