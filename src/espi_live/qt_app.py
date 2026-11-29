@@ -1273,6 +1273,7 @@ class ViewNavigation:
                     self.polygon_draft.append((min(x / max(1, width - 1), 1.0),
                                                min(y / max(1, height - 1), 1.0)))
                     self.update()
+                    self.cornerAdded.emit()
             self.setFocus()
             return
         if event.button() == Qt.LeftButton:
@@ -1426,6 +1427,7 @@ class GLImageView(ViewNavigation, QOpenGLWidget):
     zoomChanged = Signal(float)  # zoom relative to fit-to-window
     imageClicked = Signal(int, int)  # the image pixel clicked (not dragged)
     polygonChanged = Signal(object)  # a region finished with Apply
+    cornerAdded = Signal()  # a region corner was clicked while drawing
 
     def __init__(self, parent=None):
         """Create the view; GL resources are made in initializeGL.
@@ -1583,6 +1585,7 @@ class CpuImageView(ViewNavigation, QWidget):
     zoomChanged = Signal(float)  # zoom relative to fit-to-window
     imageClicked = Signal(int, int)  # the image pixel clicked (not dragged)
     polygonChanged = Signal(object)  # a region finished with Apply
+    cornerAdded = Signal()  # a region corner was clicked while drawing
 
     def __init__(self, parent=None):
         """Create the fallback view.
@@ -5647,9 +5650,13 @@ class MainWindow(QMainWindow):
         self.view.hovered.connect(self._set_hover)
         self.view.imageClicked.connect(self._image_clicked)
         self.view.polygonChanged.connect(self._polygon_changed)
+        self.view.cornerAdded.connect(lambda: self._corner_added(self.view))
+        # The second pane never changes which camera is displayed: a click on
+        # it only adds a region corner while Draw region is on.
         self.second_view = GLImageView() if use_gl else CpuImageView()
         self.second_view.hovered.connect(self._set_hover)
-        self.second_view.imageClicked.connect(self._second_clicked)
+        self.second_view.polygonChanged.connect(self._second_polygon_changed)
+        self.second_view.cornerAdded.connect(lambda: self._corner_added(self.second_view))
         self.second_view.setVisible(False)
         # Small captions name each pane in split view (on screen only).
         self.view_caption = self._pane_caption()
@@ -6518,8 +6525,10 @@ class MainWindow(QMainWindow):
         self.region_draw = QPushButton("Draw region")
         self.region_draw.setCheckable(True)
         self.region_draw.setToolTip("Switch to Raw to see the whole sample. Click "
-                                    "around it, then press Apply. Turn Draw off to "
-                                    "cancel; zoom with the wheel and pan with right-drag.")
+                                    "around it, then press Apply. In split view, click "
+                                    "on either camera's pane: the region goes to that "
+                                    "camera. Turn Draw off to cancel; zoom with the "
+                                    "wheel and pan with right-drag.")
         self.region_draw.toggled.connect(self._polygon_drawing)
         self.region_apply = QPushButton("Apply")
         self.region_apply.setEnabled(False)
@@ -7694,8 +7703,9 @@ class MainWindow(QMainWindow):
         self.split_action = QAction("Split two streams", self)
         self.split_action.setCheckable(True)
         set_tooltip(self.split_action,
-                    "Show two cameras side by side. Click a pane to make that camera "
-                    "the one the controls edit. Needs two processing cameras.")
+                    "Show two cameras side by side. The left pane is the camera the "
+                    "controls edit (pick it in the camera drop-down). Needs two "
+                    "processing cameras.")
         self.split_action.triggered.connect(
             lambda on: self.set_display_mode("split" if on else "single"))
         menu.addAction(self.split_action)
@@ -8389,9 +8399,45 @@ class MainWindow(QMainWindow):
         self.region_note.setText("Region active for Previous/Reference" if polygon else
                                  "Full frame (Previous/Reference)")
         self.region_clear.setEnabled(bool(polygon))
+        self._show_second_polygon()
+
+    def _split_second(self):
+        """Find the camera the right-hand split pane shows.
+
+        Args: None.
+        Returns: The second Channel while split view shows one, else None.
+        """
+        channel = self.second_channel
+        if self.display_mode == "split" and channel is not None and \
+                channel.engine is not None:
+            return channel
+        return None
+
+    def _show_second_polygon(self):
+        """Show the right-hand pane's camera's committed region (or none).
+
+        Args: None.
+        Returns: None; any unfinished draft on that pane is dropped.
+        """
+        channel = self._split_second()
+        self.second_view.set_polygon(channel.engine.settings().polygon
+                                     if channel is not None else ())
+
+    def _second_pane_changed(self):
+        """Cancel drawing when the right-hand pane's camera may have changed.
+
+        Args: None.
+        Returns: None.
+        """
+        self.region_draw.setChecked(False)
+        self._show_second_polygon()
 
     def _polygon_drawing(self, drawing):
         """Start a draft, or cancel it without changing the committed region.
+
+        In split view both panes take corners: the region goes to the
+        camera whose pane is clicked, and a click on the other pane starts
+        over there.
 
         Args: drawing is the Draw region button's checked state.
         Returns: None.
@@ -8399,9 +8445,28 @@ class MainWindow(QMainWindow):
         self.region_apply.setEnabled(drawing)
         if drawing:
             self.view.start_polygon()
-            self.region_note.setText("Click at least 3 corners on the image, then Apply")
+            if self._split_second() is not None:
+                self.second_view.start_polygon()
+                self.region_note.setText("Click at least 3 corners on either camera's "
+                                         "image, then Apply")
+            else:
+                self.region_note.setText("Click at least 3 corners on the image, then Apply")
         else:
             self._show_polygon(self.engine.settings().polygon)
+
+    def _corner_added(self, view):
+        """Keep the region on one pane: restart the other pane's draft.
+
+        Args: view is the pane (self.view or self.second_view) clicked.
+        Returns: None.
+        """
+        other = self.second_view if view is self.view else self.view
+        if other.polygon_draft:
+            other.start_polygon()
+        channel = self.current if view is self.view else self._split_second()
+        if channel is not None:
+            self.region_note.setText(f"Region for {channel.label}: "
+                                     f"{len(view.polygon_draft)} corner(s), Apply at 3+")
 
     def _apply_polygon(self):
         """Finish the draft or explain why more corners are needed.
@@ -8409,7 +8474,8 @@ class MainWindow(QMainWindow):
         Args: None.
         Returns: None.
         """
-        if not self.view.finish_polygon():
+        view = self.second_view if self.second_view.polygon_draft else self.view
+        if not view.finish_polygon():
             self.region_note.setText("Select at least 3 non-collinear corners")
 
     def _polygon_changed(self, polygon):
@@ -8432,58 +8498,17 @@ class MainWindow(QMainWindow):
         self.region_draw.setChecked(False)
         self._show_polygon(())
 
-    def _show_polygon(self, polygon):
-        """Restore a camera's committed region and its status text.
-
-        Args: polygon contains normalized image-coordinate vertices.
-        Returns: None.
-        """
-        self.view.set_polygon(polygon)
-        self.region_note.setText("Region active for Previous/Reference" if polygon else
-                                 "Full frame (Previous/Reference)")
-        self.region_clear.setEnabled(bool(polygon))
-
-    def _polygon_drawing(self, drawing):
-        """Start a draft, or cancel it without changing the committed region.
-
-        Args: drawing is the Draw region button's checked state.
-        Returns: None.
-        """
-        self.region_apply.setEnabled(drawing)
-        if drawing:
-            self.view.start_polygon()
-            self.region_note.setText("Click at least 3 corners on the image, then Apply")
-        else:
-            self._show_polygon(self.engine.settings().polygon)
-
-    def _apply_polygon(self):
-        """Finish the draft or explain why more corners are needed.
-
-        Args: None.
-        Returns: None.
-        """
-        if not self.view.finish_polygon():
-            self.region_note.setText("Select at least 3 non-collinear corners")
-
-    def _polygon_changed(self, polygon):
-        """Save a finished region to the displayed camera's settings.
+    def _second_polygon_changed(self, polygon):
+        """Save a region finished on the right-hand pane to that camera.
 
         Args: polygon contains normalized vertices.
         Returns: None.
         """
-        self.engine.update_settings(polygon=polygon)
+        channel = self._split_second()
+        if channel is not None:
+            channel.engine.update_settings(polygon=polygon)
+            self.log.write(f"Region set for {channel.label}.")
         self.region_draw.setChecked(False)
-        self._show_polygon(polygon)
-
-    def _clear_polygon(self):
-        """Cancel drawing and restore full-frame measurement for this camera.
-
-        Args: None.
-        Returns: None.
-        """
-        self.engine.update_settings(polygon=())
-        self.region_draw.setChecked(False)
-        self._show_polygon(())
 
     def _ensure_daq(self):
         """Create the DAQ controller on first use.
@@ -9376,16 +9401,6 @@ class MainWindow(QMainWindow):
         label.setVisible(False)
         return label
 
-    def _second_clicked(self, x, y):
-        """Make the second pane's camera the displayed one.
-
-        Args: x and y are the image pixel clicked.
-        Returns: None.
-        """
-        if self.display_mode == "split" and self.second_channel is not None:
-            self.show_channel(self.second_channel)
-        self._image_clicked(x, y)
-
     def _active_channels(self):
         """List the channels that are processing.
 
@@ -9480,6 +9495,7 @@ class MainWindow(QMainWindow):
                            f"{self.second_channel.label}.")
         self._sync_stream_actions()
         self._show_captions()
+        self._second_pane_changed()
 
     def _pick_second_channel(self):
         """Choose the channel the second pane (or window) shows.
@@ -9510,7 +9526,9 @@ class MainWindow(QMainWindow):
         Returns: None.
         """
         if self.display_mode != "single" or self.stream_window is not None:
-            self.second_channel = self._pick_second_channel()
+            second, self.second_channel = self.second_channel, self._pick_second_channel()
+            if second is not self.second_channel:
+                self._second_pane_changed()
         self._sync_stream_actions()
         if self.stream_window is not None:
             self.stream_window.set_channel(self.second_channel)
