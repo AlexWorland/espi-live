@@ -364,14 +364,17 @@ def restore_channel(log, info, demo=False, profiles=None):
     return channel
 
 
-def open_camera_channels(log, profiles=None):
+def open_camera_channels(log, profiles=None, choose=None):
     """Detect the cameras and open the first one that works, for startup.
 
     FLIR cameras are tried first, then recognised capture adapters; other
     video devices are listed but never opened here.
 
     Args: log is the shared AppLog; profiles is a profiles.ProfileStore
-        whose saved profiles replace each camera's defaults, or None.
+        whose saved profiles replace each camera's defaults, or None;
+        choose is called with the list of channels after detection and
+        before any camera opens (the window's frame-rate and resolution
+        dialog), and may change each channel's settings; None skips it.
     Returns: A list of Channel, one per camera, with the first openable one
         active (opened, not started). Raises when no camera may be opened
         or none of them opens.
@@ -384,6 +387,8 @@ def open_camera_channels(log, profiles=None):
     if len(channels) > 1:
         log.write(f"{len(channels)} cameras detected: "
                   + ", ".join(channel.label for channel in channels))
+    if choose is not None:
+        choose(channels)
     error = None
     for channel in candidates:
         try:

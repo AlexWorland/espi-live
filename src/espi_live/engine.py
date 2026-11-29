@@ -89,6 +89,10 @@ class Settings:
     exposure_us: float = 8000.0
     gain_db: float = 0.0
     fps: float = 30.0
+    # Sensor binning of a FLIR camera, chosen before acquisition starts (the
+    # startup dialog): 1 = full resolution, 2 or 4 = that many pixels binned
+    # in each direction. Applied only when the camera opens.
+    binning: int = 1
     noise_reduction: float = 0.0  # 0–95 slider; 0 = off. See denoise_strength.
     average: int = DEFAULT_AVERAGE
     rolling: bool = False         # running average instead of one image per N frames
@@ -649,10 +653,10 @@ class Engine:
         settings = self.settings()
         attempt = (sources.make_session(
                        self.log, self.info, settings.exposure_us,
-                       settings.gain_db, settings.fps)
+                       settings.gain_db, settings.fps, settings.binning)
                    if self.info is not None else
                    CameraSession(self.log, self.serial, settings.exposure_us,
-                                 settings.gain_db, settings.fps))
+                                 settings.gain_db, settings.fps, settings.binning))
         attempt.open()
         self._attach_camera(attempt)
 
@@ -2038,7 +2042,8 @@ class Engine:
         try:
             settings = self.settings()
             attempt = sources.open_first_live(
-                self.log, settings.exposure_us, settings.gain_db, settings.fps)
+                self.log, settings.exposure_us, settings.gain_db, settings.fps,
+                settings.binning)
         except Exception as exc:
             error_reports.caught(self.log, exc, "switch_live", "Still in dummy mode")
             self.events.put(("switch_failed", str(exc)))

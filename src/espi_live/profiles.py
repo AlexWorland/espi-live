@@ -69,6 +69,7 @@ RANGES = {
     "exposure_us": CAMERA_RANGES["ExposureTime"],
     "gain_db": CAMERA_RANGES["Gain"],
     "fps": CAMERA_RANGES["AcquisitionFrameRate"],
+    "binning": (1, 4),
     "noise_reduction": (0, MAX_DENOISE_PERCENT),
     "average": (1, 60),
     "ref_refresh_s": (0, 10),
@@ -175,7 +176,8 @@ def summary(profile):
     """
     s = profile.settings
     return (f"exposure {s.exposure_us:g} µs, gain {s.gain_db:g} dB, {s.fps:g} fps, "
-            f"{s.mode} view" + (", LabVIEW flow" if profile.labview_flow else ""))
+            + (f"binning {s.binning}, " if s.binning > 1 else "")
+            + f"{s.mode} view" + (", LabVIEW flow" if profile.labview_flow else ""))
 
 
 def _segment(text):
