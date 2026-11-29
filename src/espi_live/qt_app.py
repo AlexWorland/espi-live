@@ -5687,7 +5687,8 @@ class MainWindow(QMainWindow):
         self.display_mode = "single"  # or "split" or "overlay": how two streams show
         self.active_streams = 0  # processing cameras at the last _stream_follow
         self.second_channel = None  # the Channel the second pane (or window) shows
-        self.second_sequence = None  # (sequences) last drawn for the second stream
+        self.second_sequence = None  # (sequences) last drawn for the overlay blend
+        self.second_packet = None  # the FramePacket last drawn in the second pane
         self.stream_window = None  # the second stream window, built on first use
         # The controls dock takes the full window height; the log sits under
         # the image only.
@@ -9328,12 +9329,16 @@ class MainWindow(QMainWindow):
         """Draw the newest engine frame if it has not been drawn yet.
 
         Nothing is drawn while the displayed camera is frozen. In split view
-        the second pane is drawn here too; in overlay mode the blend of the
-        two streams replaces the single image.
+        the second pane is drawn here too, first and on its own camera's
+        frames, so the displayed camera being frozen, slow (a block average
+        filling) or stalled never holds it back; in overlay mode the blend
+        of the two streams replaces the single image.
 
         Args: None.
         Returns: None.
         """
+        if self.display_mode == "split":
+            self._draw_second()
         if self.current.frozen is not None:
             return
         if self.display_mode == "overlay":
@@ -9345,8 +9350,6 @@ class MainWindow(QMainWindow):
         self.drawn_sequence = packet.sequence
         self._draw(packet)
         self.drawn_frames += 1
-        if self.display_mode == "split":
-            self._draw_second()
 
     def _draw(self, packet):
         """Put a frame on screen, rebuilding the color table only when needed.
@@ -9467,6 +9470,7 @@ class MainWindow(QMainWindow):
         previous, self.display_mode = self.display_mode, mode
         self.second_channel = self._pick_second_channel()
         self.second_sequence = None
+        self.second_packet = None
         self.drawn_sequence = 0
         self.second_view.setVisible(mode == "split")
         self.image_grid.setColumnStretch(1, 1 if mode == "split" else 0)
@@ -9550,17 +9554,25 @@ class MainWindow(QMainWindow):
             return
 
     def _draw_second(self):
-        """Draw the second pane's newest frame.
+        """Draw the second pane's newest frame, or the frame its camera holds.
+
+        The pane follows only its own camera: its newest packet, or the one
+        held while that camera is frozen (it was frozen while displayed,
+        then moved to this pane).
 
         Args: None.
         Returns: None.
         """
-        packet = self.second_channel.engine.latest_packet() \
-            if self.second_channel is not None and self.second_channel.engine \
-            is not None else None
-        if packet is None or packet.sequence == self.second_sequence:
+        channel = self.second_channel
+        if channel is None or channel.engine is None:
             return
-        self.second_sequence = packet.sequence
+        packet = channel.frozen if channel.frozen is not None else \
+            channel.engine.latest_packet()
+        # By identity, not sequence: two cameras' sequences can coincide when
+        # the pane changes camera, and a held frame is drawn only once.
+        if packet is None or packet is self.second_packet:
+            return
+        self.second_packet = packet
         key = round(packet.gamma, 4)
         table = display_rgb_table(packet.gamma)
         self.second_view.show_packet(packet, table, key)
