@@ -9182,18 +9182,6 @@ class TwoStreamTests(WindowTestCase):
         self.assertTrue(self.window.view_caption.isHidden())
         self.assertTrue(self.log.has("Hiding the second stream"))
 
-    def test_clicking_the_second_pane_switches_cameras(self):
-        """A click on the second pane makes its camera the displayed one.
-
-        Args: None.
-        Returns: None.
-        """
-        second = self.add_second_camera()
-        self.window.set_display_mode("split")
-        self.window._second_clicked(3, 4)
-        self.assertIs(self.window.current, second)
-        self.assertEqual(self.window.second_channel.label, "Synthetic camera (DEMO1)")
-
     def test_overlay_mode_is_exclusive_and_blends(self):
         """Overlay switches off split and blends both cameras' frames.
 
@@ -9332,16 +9320,6 @@ class TwoStreamTests(WindowTestCase):
         self.window.set_display_mode("split")  # already split: nothing changes
         self.assertEqual(self.window.display_mode, "split")
         self.assertFalse(self.window.second_view.isHidden())
-
-    def test_clicking_the_main_pane_in_single_mode(self):
-        """A click outside split view only moves the pixel square.
-
-        Args: None.
-        Returns: None.
-        """
-        with mock.patch.object(self.window, "_image_clicked") as clicked:
-            self.window._second_clicked(2, 3)
-        clicked.assert_called_once_with(2, 3)
 
     def test_both_drivers_on_one_camera_go_to_thor_1(self):
         """A camera two drivers name is claimed by Thor 1.

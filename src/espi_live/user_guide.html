@@ -1406,8 +1406,8 @@ python -m espi_live</code></pre>
             flicker) and what auto-tune is doing. On screen only: saved frames
             and recordings never show it.</li>
           <li><strong>Split two streams</strong> — show two cameras side by
-            side, each pane named with its camera; click a pane to make that
-            camera the one the controls edit. Needs two processing cameras,
+            side, each pane named with its camera; the left pane is the camera
+            the controls edit. Needs two processing cameras,
             and turns on by itself when a second camera starts; see <a href="#two-streams">Two streams at once</a>.</li>
           <li><strong>Overlay two streams</strong> — blend two cameras into
             one image (the average of the two grey levels), for example the
@@ -1440,8 +1440,12 @@ python -m espi_live</code></pre>
             panes side by side. The left pane is the displayed camera (the
             one the controls panel edits); the right pane shows another
             processing camera. Each pane is named at its top left. Clicking
-            a pane makes that camera the displayed one, so the panes swap:
-            the camera you clicked takes the controls with it. Freeze,
+            a pane never moves the cameras: to give the controls to the
+            other camera, pick it in the camera drop-down.
+            <strong>Draw region</strong> works on either pane: click the
+            corners on the camera you want and press Apply, and the region is
+            saved to that camera (a click on the other pane starts the region
+            over there). Freeze,
             Save and Record apply to the displayed camera; the other pane
             keeps live updating while its camera processes. The toolbar
             shows two sets of view buttons, each headed by its camera's
