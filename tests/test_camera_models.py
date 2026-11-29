@@ -2,7 +2,8 @@
 
 import unittest
 
-from espi_live.camera_models import CameraIdentity, parse_part_number
+from espi_live.camera_models import (CameraIdentity, bandwidth_mb_s, parse_part_number,
+                                     stream_size)
 
 
 class ParsePartNumberTests(unittest.TestCase):
@@ -116,6 +117,65 @@ class CameraIdentityTests(unittest.TestCase):
         empty = CameraIdentity()
         self.assertEqual(empty.short_name(), "Camera")
         self.assertEqual(empty.description(), ["Unknown camera"])
+
+
+
+class StreamSizeTests(unittest.TestCase):
+    """stream_size and bandwidth_mb_s: the startup dialog's USB estimates."""
+
+    def test_known_models_report_their_full_frame(self):
+        """The two Blackfly S models are recognised in any case and with suffixes.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertEqual(stream_size("Blackfly S BFS-U3-63S4M"), (3072, 2048))
+        self.assertEqual(stream_size("blackfly s bfs-u3-200s6m-c"), (5472, 3648))
+
+    def test_unknown_or_missing_models_have_no_size(self):
+        """Other models, an empty name and None give None.
+
+        Args: None.
+        Returns: None.
+        """
+        for model in ("Blackfly S BFS-U3-51S5M", "", None):
+            self.assertIsNone(stream_size(model))
+
+    def test_bandwidth_is_the_mono8_payload_per_second(self):
+        """One byte per pixel times the frame rate, in 10^6 bytes per second.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertAlmostEqual(bandwidth_mb_s((3072, 2048), 1, 30), 188.74368)
+        self.assertAlmostEqual(bandwidth_mb_s((3072, 2048), 1, 12.5), 78.6432)
+
+    def test_binning_divides_each_axis_rounding_down(self):
+        """Binning by N keeps width // N by height // N pixels.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertAlmostEqual(bandwidth_mb_s((3072, 2048), 2, 30), 47.18592)
+        self.assertAlmostEqual(bandwidth_mb_s((5472, 3648), 4, 10), 1368 * 912 * 10 / 1e6)
+        self.assertAlmostEqual(bandwidth_mb_s((101, 51), 2, 1), 50 * 25 / 1e6)
+
+    def test_factors_below_one_count_as_full_resolution(self):
+        """A binning of 0 is estimated like full resolution.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertEqual(bandwidth_mb_s((3072, 2048), 0, 30),
+                         bandwidth_mb_s((3072, 2048), 1, 30))
+
+    def test_an_unknown_size_has_no_estimate(self):
+        """Without a size there is nothing to estimate.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertIsNone(bandwidth_mb_s(None, 2, 30))
 
 
 if __name__ == "__main__":

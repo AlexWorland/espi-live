@@ -2,8 +2,9 @@
 
 Only the surface that espi_live.camera uses is modelled: System, camera
 lists, cameras (with serial numbers on the transport-layer device map), node
-maps, nodes with IsReadable/IsWritable, images, the pointer-cast helpers and
-SpinnakerException.
+maps, nodes with IsReadable/IsWritable (integer nodes with an increment, and
+image-size nodes that follow the binning), images, the pointer-cast helpers
+and SpinnakerException.
 """
 
 import time
@@ -17,15 +18,16 @@ class FakeSpinnakerException(Exception):
 
 
 class FakeNode:
-    """A GenICam node (enum, enum entry, boolean or float)."""
+    """A GenICam node (enum, enum entry, boolean, integer or float)."""
 
     def __init__(self, value=0.0, minimum=0.0, maximum=100.0, readable=True,
-                 writable=True, entries=None):
+                 writable=True, entries=None, increment=1):
         """Create a node.
 
-        Args: value is the initial value; minimum and maximum are the float
-            limits; readable and writable are the access flags; entries maps
-            entry names to FakeNode enum entries for enumeration nodes.
+        Args: value is the initial value; minimum and maximum are the
+            numeric limits; readable and writable are the access flags;
+            entries maps entry names to FakeNode enum entries for
+            enumeration nodes; increment is an integer node's step.
         Returns: None.
         """
         self.value = value
@@ -34,6 +36,7 @@ class FakeNode:
         self.readable = readable
         self.writable = writable
         self.entries = entries or {}
+        self.increment = increment
         self.fail_limits = False
         self.fail_get = False
         self.fail_set = False
@@ -86,6 +89,14 @@ class FakeNode:
         """
         return self.maximum
 
+    def GetInc(self):
+        """Return an integer node's step.
+
+        Args: None.
+        Returns: The increment.
+        """
+        return self.increment
+
     def GetEntryByName(self, name):
         """Look up an enumeration entry.
 
@@ -102,6 +113,76 @@ def enum_entry(value):
     Returns: A FakeNode whose GetValue() is value.
     """
     return FakeNode(value=value)
+
+
+class FakeLinkedNode(FakeNode):
+    """An integer node whose value or upper limit follows other nodes.
+
+    A camera derives WidthMax from the binning and limits Width to the room
+    OffsetX leaves; callables model that.
+    """
+
+    def __init__(self, value=0, minimum=0, value_of=None, maximum_of=None, **kwargs):
+        """Create a linked node.
+
+        Args: value and minimum are as for FakeNode; value_of returns the
+            current value (None keeps the stored one); maximum_of returns
+            the current upper limit; kwargs are FakeNode's other arguments.
+        Returns: None.
+        """
+        super().__init__(value, minimum, **kwargs)
+        self.value_of = value_of
+        self.maximum_of = maximum_of
+
+    def GetValue(self):
+        """Return the derived value, or the stored one.
+
+        Args: None.
+        Returns: value_of() when given, else the stored value.
+        """
+        value = super().GetValue()
+        return value if self.value_of is None else self.value_of()
+
+    def GetMax(self):
+        """Return the derived upper limit.
+
+        Args: None.
+        Returns: maximum_of() when given, else the stored maximum.
+        """
+        return self.maximum if self.maximum_of is None else self.maximum_of()
+
+
+def binning_nodes(width=3072, height=2048, largest=4, prefix="Binning"):
+    """Build the integer image-size nodes of a camera that can bin.
+
+    WidthMax and HeightMax follow the binning (or decimation) factor, and
+    Width and Height may only fill the room their offsets leave, as on a
+    Blackfly S. Width and OffsetX step by 4, Height and OffsetY by 2.
+
+    Args: width and height are the full sensor size; largest is the biggest
+        factor the camera accepts; prefix is "Binning" (which adds the
+        selector and the Sum/Average mode enums) or "Decimation".
+    Returns: A dict of nodes to add to a FakeCamera's node map.
+    """
+    horizontal, vertical = FakeNode(1, 1, largest), FakeNode(1, 1, largest)
+    offset_x, offset_y = FakeNode(0, 0, width, increment=4), FakeNode(0, 0, height, increment=2)
+    width_max = FakeLinkedNode(value_of=lambda: width // horizontal.value, writable=False)
+    height_max = FakeLinkedNode(value_of=lambda: height // vertical.value, writable=False)
+    nodes = {
+        f"{prefix}Horizontal": horizontal, f"{prefix}Vertical": vertical,
+        "OffsetX": offset_x, "OffsetY": offset_y,
+        "WidthMax": width_max, "HeightMax": height_max,
+        "Width": FakeLinkedNode(width, 8, increment=4, maximum_of=lambda:
+                                width_max.GetValue() - offset_x.value),
+        "Height": FakeLinkedNode(height, 2, increment=2, maximum_of=lambda:
+                                 height_max.GetValue() - offset_y.value),
+    }
+    if prefix == "Binning":
+        nodes["BinningSelector"] = FakeNode(1, entries={"All": enum_entry(0)})
+        for axis in ("Horizontal", "Vertical"):
+            nodes[f"Binning{axis}Mode"] = FakeNode(
+                0, entries={"Sum": enum_entry(0), "Average": enum_entry(1)})
+    return nodes
 
 
 class FakeNodeMap:

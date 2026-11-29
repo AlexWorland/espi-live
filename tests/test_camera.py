@@ -13,7 +13,7 @@ import numpy as np
 
 from espi_live import camera
 from fake_pyspin import (FakeCamera, FakeImage, FakeNode, FakeSpinnakerException,
-                         FakeSystem, make_pyspin)
+                         FakeSystem, binning_nodes, make_pyspin)
 from list_log import ListLog
 
 
@@ -155,6 +155,58 @@ class NodeHelperTests(FakeSpinTestCase):
         nodemap.nodes["Gain"].readable = False
         self.assertFalse(camera.set_float(nodemap, "Gain", 1.0))
 
+    def test_set_int_clamps_to_the_node_limits(self):
+        """An integer outside the node's range is written at the nearest limit.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.cam.GetNodeMap()
+        nodemap.nodes["Count"] = FakeNode(5, 1, 10)
+        self.assertTrue(camera.set_int(nodemap, "Count", 500))
+        self.assertEqual(nodemap.nodes["Count"].value, 10)
+        self.assertTrue(camera.set_int(nodemap, "Count", -3))
+        self.assertEqual(nodemap.nodes["Count"].value, 1)
+
+    def test_set_int_rounds_down_to_a_step_from_the_minimum(self):
+        """A value between steps drops to the step below, counted from the minimum.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.cam.GetNodeMap()
+        nodemap.nodes["Width"] = FakeNode(8, 2, 3072, increment=4)
+        self.assertTrue(camera.set_int(nodemap, "Width", 9.7))
+        self.assertEqual(nodemap.nodes["Width"].value, 6)
+        self.assertTrue(camera.set_int(nodemap, "Width", 5000))
+        self.assertEqual(nodemap.nodes["Width"].value, 3070)
+
+    def test_set_int_treats_a_zero_increment_as_one(self):
+        """A node that reports no step accepts every integer in range.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.cam.GetNodeMap()
+        nodemap.nodes["Count"] = FakeNode(0, 0, 10, increment=0)
+        self.assertTrue(camera.set_int(nodemap, "Count", 7))
+        self.assertEqual(nodemap.nodes["Count"].value, 7)
+
+    def test_set_int_refuses_read_only_unreadable_and_missing_nodes(self):
+        """An integer that cannot be both read and written is left alone.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.cam.GetNodeMap()
+        nodemap.nodes["Fixed"] = FakeNode(4, 0, 10, writable=False)
+        nodemap.nodes["Hidden"] = FakeNode(4, 0, 10, readable=False)
+        self.assertFalse(camera.set_int(nodemap, "Fixed", 2))
+        self.assertFalse(camera.set_int(nodemap, "Hidden", 2))
+        self.assertFalse(camera.set_int(nodemap, "Missing", 2))
+        self.assertEqual((nodemap.nodes["Fixed"].value, nodemap.nodes["Hidden"].value),
+                         (4, 4))
+
     def test_readable_float_node_returns_node(self):
         """A readable node is returned as is.
 
@@ -261,6 +313,181 @@ class ConfigureCameraTests(FakeSpinTestCase):
         self.cam.nodemap.nodes.clear()
         camera.configure_camera(self.cam, self.log)
         self.assertEqual(len(self.log.at("WARNING")), 8)
+
+    def test_logs_the_full_sensor_resolution(self):
+        """A camera that reports its image size logs it as the full sensor.
+
+        Args: None.
+        Returns: None.
+        """
+        self.cam.nodemap.nodes.update(binning_nodes())
+        camera.configure_camera(self.cam, self.log)
+        self.assertIn("Resolution: 3072 × 2048 (full sensor)", self.log.lines)
+        self.assertEqual(self.log.at("WARNING"), [])
+
+    def test_bins_before_logging_the_binned_resolution(self):
+        """A binning choice is written to the camera and the smaller frame is logged.
+
+        Args: None.
+        Returns: None.
+        """
+        self.cam.nodemap.nodes.update(binning_nodes())
+        nodemap = camera.configure_camera(self.cam, self.log, binning=2)
+        self.assertEqual((nodemap.nodes["BinningHorizontal"].value,
+                          nodemap.nodes["BinningVertical"].value), (2, 2))
+        self.assertIn("Resolution: 1536 × 1024 (binned 2 × 2)", self.log.lines)
+        self.assertEqual(nodemap.nodes["AcquisitionFrameRate"].value, 30.0)
+
+    def test_open_session_applies_its_binning(self):
+        """CameraSession passes its binning to the camera before acquisition starts.
+
+        Args: None.
+        Returns: None.
+        """
+        self.cam.nodemap.nodes.update(binning_nodes())
+        session = camera.CameraSession(self.log, binning=4)
+        session.open()
+        self.assertEqual(self.cam.calls, ["Init", "BeginAcquisition"])
+        self.assertEqual((self.cam.nodemap.nodes["Width"].value,
+                          self.cam.nodemap.nodes["Height"].value), (768, 512))
+        self.assertIn("Resolution: 768 × 512 (binned 4 × 4)", self.log.lines)
+
+
+class ApplyBinningTests(FakeSpinTestCase):
+    """apply_binning: binning or decimation at the full field of view."""
+
+    def nodes(self, **kwargs):
+        """Give the camera binning-capable image-size nodes.
+
+        Args: kwargs are passed to fake_pyspin.binning_nodes.
+        Returns: The camera's node map.
+        """
+        self.cam.nodemap.nodes.update(binning_nodes(**kwargs))
+        return self.cam.nodemap
+
+    def test_bins_both_axes_by_averaging_and_fills_the_binned_sensor(self):
+        """Binning by 2 selects all, averages, and sizes the frame to the binned sensor.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.nodes()
+        self.assertEqual(camera.apply_binning(self.log, nodemap, 2), 2)
+        values = {name: node.value for name, node in nodemap.nodes.items()
+                  if name.startswith(("Binning", "Offset", "Width", "Height"))
+                  and not name.endswith("Max")}
+        self.assertEqual(values, {
+            "BinningSelector": 0, "BinningHorizontalMode": 1, "BinningVerticalMode": 1,
+            "BinningHorizontal": 2, "BinningVertical": 2,
+            "OffsetX": 0, "OffsetY": 0, "Width": 1536, "Height": 1024})
+        self.assertEqual(self.log.at("WARNING"), [])
+
+    def test_factor_one_returns_a_binned_cropped_camera_to_full_size(self):
+        """A camera left binned with an offset ROI returns to the whole sensor.
+
+        Offsets are cleared before the size is written, so the size is not
+        cut short by the old offset.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.nodes()
+        for name, value in (("BinningHorizontal", 2), ("BinningVertical", 2),
+                            ("OffsetX", 400), ("OffsetY", 200),
+                            ("Width", 640), ("Height", 480)):
+            nodemap.nodes[name].value = value
+        self.assertEqual(camera.apply_binning(self.log, nodemap, 1), 1)
+        self.assertEqual([nodemap.nodes[name].value for name in (
+            "BinningHorizontal", "BinningVertical", "OffsetX", "OffsetY", "Width", "Height")],
+            [1, 1, 0, 0, 3072, 2048])
+        self.assertEqual(self.log.at("WARNING"), [])
+
+    def test_factors_below_one_mean_full_resolution(self):
+        """Zero or a negative factor is treated as 1, without a warning.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.nodes()
+        for factor in (0, -2):
+            self.assertEqual(camera.apply_binning(self.log, nodemap, factor), 1)
+            self.assertEqual(nodemap.nodes["BinningHorizontal"].value, 1)
+        self.assertEqual(self.log.at("WARNING"), [])
+
+    def test_decimation_is_used_when_the_camera_cannot_bin(self):
+        """A model with only decimation nodes is decimated instead.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.nodes(prefix="Decimation")
+        self.assertEqual(camera.apply_binning(self.log, nodemap, 2), 2)
+        self.assertEqual([nodemap.nodes[name].value for name in (
+            "DecimationHorizontal", "DecimationVertical", "Width", "Height")],
+            [2, 2, 1536, 1024])
+        self.assertNotIn("BinningSelector", nodemap.nodes)
+        self.assertEqual(self.log.at("WARNING"), [])
+
+    def test_a_factor_beyond_the_camera_is_clamped_and_reported(self):
+        """Asking for 4 on a camera that bins by at most 2 applies 2 and warns.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.nodes(largest=2)
+        self.assertEqual(camera.apply_binning(self.log, nodemap, 4), 2)
+        self.assertEqual(nodemap.nodes["Width"].value, 1536)
+        self.assertEqual(self.log.at("WARNING"), ["Camera cannot bin by 4; using 2."])
+
+    def test_a_camera_without_binning_stays_full_size_and_warns(self):
+        """Without binning or decimation nodes the factor falls back to 1.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertEqual(camera.apply_binning(self.log, self.cam.nodemap, 2), 1)
+        self.assertEqual(self.log.at("WARNING"), ["Camera cannot bin by 2; using 1."])
+
+    def test_a_failing_binning_node_is_reported_and_decimation_tried(self):
+        """An SDK error on the binning nodes is logged; decimation is tried next.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.nodes()
+        nodemap.nodes.update({"DecimationHorizontal": FakeNode(1, 1, 4),
+                              "DecimationVertical": FakeNode(1, 1, 4)})
+        nodemap.nodes["BinningVertical"].fail_set = True
+        self.assertEqual(camera.apply_binning(self.log, nodemap, 2), 2)
+        self.assertEqual(self.log.at("WARNING"), ["Could not set binning 2: set failed"])
+        self.assertEqual((nodemap.nodes["DecimationHorizontal"].value,
+                          nodemap.nodes["DecimationVertical"].value), (2, 2))
+
+    def test_an_unreachable_binning_node_falls_back_to_full_size(self):
+        """A node map that refuses the binning node leaves the camera unbinned.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.nodes()
+        nodemap.raising.add("BinningHorizontal")
+        self.assertEqual(camera.apply_binning(self.log, nodemap, 2), 1)
+        self.assertEqual(self.log.at("WARNING"), [
+            "Could not set binning 2: no access to BinningHorizontal",
+            "Camera cannot bin by 2; using 1."])
+        self.assertEqual(nodemap.nodes["Width"].value, 3072)
+
+    def test_an_image_size_error_is_reported_and_the_factor_kept(self):
+        """An SDK error while resetting offsets and size is logged, not raised.
+
+        Args: None.
+        Returns: None.
+        """
+        nodemap = self.nodes()
+        nodemap.nodes["OffsetY"].fail_set = True
+        self.assertEqual(camera.apply_binning(self.log, nodemap, 2), 2)
+        self.assertEqual(self.log.at("WARNING"), ["Could not reset the image size: set failed"])
+        self.assertEqual(nodemap.nodes["BinningHorizontal"].value, 2)
 
 
 class SessionOpenTests(FakeSpinTestCase):
