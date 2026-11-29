@@ -34,7 +34,8 @@ from espi_live.pixel_square import (SQUARE_INTERVAL_S, SquarePacket,
 from espi_live.diagnostics import (FrameGapMonitor, SharpnessMonitor,
                                    StreamCounterMonitor, settings_summary)
 from espi_live.camera_reports import capture_report
-from espi_live.camera import CameraSession
+from espi_live.auto_exposure import AutoExposure, AutoExposureStep
+from espi_live.camera import CAMERA_RANGES, CameraSession
 from espi_live.phase import (CALIBRATION_SETS, DEFAULT_PHASE_FILTER,
                              DEFAULT_PHASE_STEPS, DEFAULT_SETTLE_FRAMES, NOMINAL_STEP,
                              DemoInterferometer, PhaseState, PiezoMoveError,
@@ -568,6 +569,7 @@ class Engine:
         self._settings_lock = threading.Lock()
         self._actions = queue.SimpleQueue()
         self._calibration = None  # a running NoiseCalibration (worker thread only)
+        self._auto_exposure = None  # a running AutoExposure (worker thread only)
         self._floor = None          # (floor_key, float32 map) last measured (worker only)
         self._floor_measure = None  # (floor_key or None, running NoiseFloorMap) (worker only)
         self._saves_waiting = 0  # frame saves queued or being written
@@ -789,7 +791,11 @@ class Engine:
             max_send_fps or refocus, sent to a source that takes them, the
             iPhone; ignored by other cameras) or "drive" (payload drive, a
             daq.Drive: what the DAQ outputs produce, for the simulated
-            drumhead in demo mode; ignored by cameras).
+            drumhead in demo mode; ignored by cameras) or "auto_exposure"
+            (set exposure, then gain, from the raw frames so the brightest
+            1 % of pixels sit near 80 % of full scale; each change and the
+            result arrive as "auto_exposure" events carrying an
+            auto_exposure.AutoExposureStep, the last one with done=True).
         Returns: None.
         """
         if action in ("save", "save_compare"):
@@ -1155,6 +1161,7 @@ class Engine:
             if (s.single_field and not s.raw_difference and
                     self.camera is not None and self.camera.interlaced):
                 frame = single_field(frame)
+            metered = frame  # the raw frame, before noise reduction blends it
 
             if self._raw_tap.is_set():
                 self._raw_sequence += 1
@@ -1210,6 +1217,9 @@ class Engine:
                         self.camera.set_float("AcquisitionFrameRate", s.fps)
                     applied = s
                     last_setting_time = now
+            if self._auto_exposure is not None:
+                self._step_auto_exposure(metered, s, not self.demo and (
+                    (s.exposure_us, s.gain_db) != (applied.exposure_us, applied.gain_db)), now)
 
             reference_view = s.mode == "Reference" and not s.raw_difference
             if (reference_view and s.auto_reference and processor.ref is None
@@ -1972,6 +1982,52 @@ class Engine:
                 self._camera_command(payload)
             elif action == "drive" and self.demo:
                 self.demo_source.set_drive(payload["drive"])
+            elif action == "auto_exposure":
+                self._start_auto_exposure()
+
+    def _start_auto_exposure(self):
+        """Begin an auto-exposure run, or report why this camera cannot have one.
+
+        Args: None.
+        Returns: None; a camera whose exposure the viewer does not set (an
+            analog camera behind a capture device) gets a finished, failed
+            "auto_exposure" event at once.
+        """
+        s = self.settings()
+        limits = dict(CAMERA_RANGES) if self.demo else self.camera.limits()
+        if "ExposureTime" not in limits:
+            step = AutoExposureStep(s.exposure_us, s.gain_db, None, 0.0, True, False,
+                                    "Auto exposure unavailable: this camera's exposure "
+                                    "is set on the camera itself")
+            self.log.write(step.message)
+            self.events.put(("auto_exposure", step))
+            return
+        self._auto_exposure = AutoExposure(limits["ExposureTime"], limits.get("Gain"),
+                                           s.fps, time.monotonic(), s.polygon)
+        self.log.write("Auto exposure: setting exposure (then gain) so the brightest "
+                       "1 % of pixels" + (" in the region" if len(s.polygon) >= 3 else "")
+                       + " sit near 80 % of full scale; the frame rate is kept.")
+
+    def _step_auto_exposure(self, frame, s, pending, now):
+        """Feed one raw frame to the running auto exposure and apply its choice.
+
+        Args: frame is the raw camera frame; s is the Settings in force;
+            pending is True while s's exposure or gain is not yet written to
+            the camera; now is time.monotonic().
+        Returns: None; changes go through update_settings, and every
+            decision is sent as an "auto_exposure" event.
+        """
+        step = self._auto_exposure.feed(frame, s.exposure_us, s.gain_db, pending, now)
+        if step is None:
+            return
+        if (step.exposure_us, step.gain_db) != (s.exposure_us, s.gain_db):
+            self.update_settings(exposure_us=step.exposure_us, gain_db=step.gain_db)
+        if step.done:
+            self._auto_exposure = None
+            self.log.write(step.message)
+        else:
+            self.log.debug(step.message)
+        self.events.put(("auto_exposure", step))
 
     def _camera_command(self, fields):
         """Send phone-only settings to a source that takes them.

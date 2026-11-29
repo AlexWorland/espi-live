@@ -127,6 +127,8 @@ COMMANDS = {
     "reference": ("capture the newest frame as the measurement reference", {}),
     "reset_previous": ("forget the stored previous frame", {}),
     "reset_average": ("restart block averaging from an empty sum", {}),
+    "auto_exposure": ("set exposure, then gain, so the brightest 1 % of pixels "
+                      "sit near 80 % of full scale (about a second)", {}),
     "switch_live": ("in demo mode, switch to the first real camera (runs in "
                     "the background)", {}),
     "display": ("show a different camera's video", {}),

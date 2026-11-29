@@ -15,7 +15,7 @@ from espi_live import diagnostics
 from espi_live import engine as engine_module
 from espi_live import paths
 from espi_live.camera import CameraInfo
-from espi_live.engine import (LABVIEW_FLOW, Engine, default_settings, is_analog,
+from espi_live.engine import (LABVIEW_FLOW, Engine, Settings, default_settings,
                               own_settings)
 from espi_live.processing import (SMOOTHING_METHODS, ESPIProcessor,
                                   NoiseCalibration,
@@ -440,11 +440,11 @@ class EngineDemoTests(unittest.TestCase):
         np.testing.assert_array_equal(
             raw_difference(frame, np.full((4, 6), 12, np.uint8)), np.full((4, 6), 3))
 
-    def test_default_settings_choose_fixed_gain_for_analog_cameras(self):
-        """Every camera starts with the noise pipeline; analog ones in Reference, Fixed gain.
+    def test_every_camera_starts_with_processing_off(self):
+        """Every camera, the analog one included, starts in Raw view with processing off.
 
-        The LabVIEW flow is no longer the analog default: it is a toggle, and
-        LABVIEW_FLOW still turns every step of the pipeline off.
+        The LabVIEW flow is a toggle, not a default, and LABVIEW_FLOW still
+        turns every step of the pipeline off.
 
         Args: None.
         Returns: None.
@@ -452,27 +452,17 @@ class EngineDemoTests(unittest.TestCase):
         analog = CameraInfo("video 1", "Hauppauge USB-Live2", kind="capture",
                             vid=0x2040, pid=0xC200)
         webcam = CameraInfo("video 2", "Some webcam", kind="capture", vid=1, pid=2)
-        self.assertTrue(is_analog(analog))
-        self.assertFalse(is_analog(webcam))
-        self.assertFalse(is_analog(CameraInfo("123")))
-        self.assertFalse(is_analog(None))
-        started = default_settings(analog)
-        self.assertEqual(started, own_settings(analog))
-        self.assertEqual(started.mode, "Reference")
-        self.assertFalse(started.scale_range)
-        self.assertEqual(started.difference_gain, 42.0)
-        for source in (analog, webcam, None):
+        for source in (analog, webcam, CameraInfo("123"), None):
             s = default_settings(source)
-            self.assertEqual((s.average, s.average_frames_first, s.ref_frames,
-                              s.smoothing, s.smoothing_method, s.auto_reference),
-                             (4, True, 16, 11, "Oriented", True), source)
+            self.assertEqual(s, own_settings(source))
+            self.assertEqual(s, Settings())
+            self.assertEqual((s.mode, s.average, s.ref_frames, s.smoothing, s.scale_range,
+                              s.difference_gain, s.min_range, s.auto_reference),
+                             ("Raw", 1, 1, 0, False, 42.0, 0, True), source)
         for key, value in {"average": 1, "average_frames_first": False, "ref_frames": 1,
                            "smoothing": 0}.items():
             self.assertEqual(LABVIEW_FLOW[key], value, key)
-        self.assertTrue(default_settings(webcam).scale_range)
-        self.assertTrue(default_settings(None).scale_range)
-        self.assertFalse(Engine(self.log, info=analog).settings().scale_range)
-        self.assertEqual(default_settings(webcam).mode, "Raw")
+        self.assertEqual(Engine(self.log, info=analog).settings(), Settings())
 
     def test_auto_reference_captures_one_when_reference_has_none(self):
         """Reference view with auto_reference captures its own baseline.
@@ -681,6 +671,30 @@ class EngineDemoTests(unittest.TestCase):
         self.assertTrue(wait_until(
             lambda: self.engine.latest_packet().sequence > first + 3))
         self.assertIn("refreshes every", self.engine.status()["hint"])
+
+
+    def test_auto_exposure_meters_the_region_of_the_demo_camera(self):
+        """The synthetic camera's exposure settles, metering only the drawn region.
+
+        Args: None.
+        Returns: None.
+        """
+        self.engine.update_settings(exposure_us=500.0, polygon=(
+            (0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)))
+        self.assertTrue(wait_until(lambda: self.engine.latest_packet() is not None))
+        self.engine.request("auto_exposure")
+        step = None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and (step is None or not step.done):
+            try:
+                kind, payload = self.engine.events.get(timeout=0.05)
+            except Exception:
+                continue
+            if kind == "auto_exposure":
+                step = payload
+        self.assertTrue(step.ok, step.message)
+        self.assertGreater(self.engine.settings().exposure_us, 500.0)
+        self.assertTrue(self.log.has("1 % of pixels in the region"))
 
 
 class SimulatedObjectEngineTests(EngineDemoTests):

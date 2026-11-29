@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-11-29 — Auto exposure for every connected camera
+
+### Previous state
+
+- Exposure and gain were set by hand, one camera at a time. Every camera's own auto exposure was switched off when it opened, and the viewer had none of its own.
+
+### Current state
+
+- New **Auto exposure** button in the Camera section, under **Requested FPS**. One press runs it on every camera that is processing (FLIR, iPhone and synthetic cameras), each from its own raw frames. It lengthens or shortens exposure until the brightest 1 % of pixels sit near 80 % of full scale (204 of 255), so at most about 1 % of the speckle clips. With a region drawn, only the region is metered. It settles in about a second, and the sliders, the status bar and the log show the result.
+- Exposure is capped at 95 % of the frame period at the requested rate, so the frame rate never drops. Gain is raised only when exposure already fills that period, and it is lowered first when the image is too bright. The frame rate itself is never changed.
+- A camera's built-in `ExposureAuto` is still off. It aims the *mean* at mid-grey, and with speckle's exponential intensity spread that clips about 13 % of the pixels, which then show no ESPI difference.
+- Analog cameras behind a capture device (exposure set on the camera) and cameras that are not processing are skipped and named in the status bar. The control server has a matching `auto_exposure` command.
+- Defaults are unchanged (exposure 8000 µs, gain 0 dB, 30 fps). Auto exposure changes exposure and gain only when pressed, and the result is saved like a manual change.
 ## 2026-11-29 — Python 3.12 on the camera PC, installed by the setup itself
 
 ### Previous state

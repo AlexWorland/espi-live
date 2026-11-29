@@ -128,12 +128,14 @@ class WordingTests(unittest.TestCase):
         Args: None.
         Returns: None.
         """
-        self.assertEqual(averaging_text(Settings()),
+        self.assertEqual(averaging_text(Settings(average=4)),
                          "4 camera frames averaged before the difference")
-        self.assertEqual(averaging_text(Settings(average_frames_first=False, rolling=True)),
+        self.assertEqual(averaging_text(Settings(average=4, average_frames_first=False,
+                                                 rolling=True)),
                          "average 4 rolling")
-        self.assertEqual(averaging_text(Settings(average_frames_first=False)), "average 4")
-        self.assertEqual(averaging_text(Settings(average=1)), "no averaging")
+        self.assertEqual(averaging_text(Settings(average=4, average_frames_first=False)),
+                         "average 4")
+        self.assertEqual(averaging_text(Settings()), "no averaging")  # the default, N 1
 
     def test_phase_counts_and_texts(self):
         """Frames per image, the range line and the hint.
@@ -141,7 +143,8 @@ class WordingTests(unittest.TestCase):
         Args: None.
         Returns: None.
         """
-        self.assertEqual(phase_frames_per_image(Settings()), 5 * (4 + 2) + 1)
+        self.assertEqual(phase_frames_per_image(Settings()), 5 * (1 + 2) + 1)
+        self.assertEqual(phase_frames_per_image(Settings(average=4)), 5 * (4 + 2) + 1)
         self.assertEqual(phase_frames_per_image(Settings(average_frames_first=False,
                                                          phase_steps=4)), 4 * 3 + 1)
         self.assertIn("filter 9 px", phase_range_text(Settings()))
@@ -362,7 +365,7 @@ class EngineLoopTests(unittest.TestCase):
         Args: None.
         Returns: None.
         """
-        self.engine.update_settings(mode="Reference", fps=60.0)
+        self.engine.update_settings(mode="Reference", fps=60.0, ref_frames=16)
         self.engine.start()
         self.assertTrue(wait_until(lambda: self.log.has(
             "Capturing reference automatically: averaging the next 16 frames.")))

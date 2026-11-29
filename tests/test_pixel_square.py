@@ -193,7 +193,7 @@ class EngineSquareTests(unittest.TestCase):
 
         self.assertTrue(wait_until(lambda: newest("Raw", True)))
         self.assertEqual(engine.latest_square().values.shape, (8, 8))
-        engine.update_settings(mode="Reference")
+        engine.update_settings(mode="Reference", auto_reference=False)  # wait for F
         self.assertTrue(wait_until(lambda: newest("Reference", False)))
         engine.request("reference")
         self.assertTrue(wait_until(lambda: newest("Reference", True)))

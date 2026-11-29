@@ -41,6 +41,7 @@ from fake_iphone import commands, lens_socket, phone_socket
 from fake_pyspin import FakeCamera, FakeSystem, make_pyspin
 from espi_live.camera import CameraInfo
 from espi_live.camera_models import CameraIdentity
+from espi_live.auto_exposure import AutoExposureStep
 from espi_live.channels import Channel, demo_channels
 from espi_live.engine import ComparePacket, Engine, FramePacket
 from espi_live.pixel_square import SquarePacket
@@ -1682,8 +1683,8 @@ class SimulatedObjectTests(WindowTestCase):
         w._handle_events()
         self.assertTrue(w.simulated_box.isHidden())
         self.assertEqual(self.engine.settings().demo_object, "Slow deformation")
-        demo = json.loads(FakeSettings.store["profiles/demo/DEMO1"])
-        self.assertEqual(demo["settings"]["demo_object"], "Follow DAQ")
+        # Camera profiles are off (profiles.CAMERA_PROFILES): nothing is saved.
+        self.assertNotIn("profiles/demo/DEMO1", FakeSettings.store)
 
 
 class SimulatedObjectSimpleUiTests(WindowTestCase):
@@ -1919,7 +1920,7 @@ class SettingsGuideTests(WindowTestCase):
             w.frames_back: ("Previous view", "Start at 1"),
             w.outlier_filter: ("neighbourhood", "Start at 0"),
             w.labview_button: ("LabVIEW ESPI 1.5", "Fixed gain", "your own settings",
-                               "Off by default", "noise pipeline"),
+                               "Off by default", "processing off"),
             w.invert: ("bright and dark", "Start off"),
             w.flip_button: ("left to right", "Start off"),
             w.clip: ("speckles", "Start at 0"),
@@ -3208,7 +3209,7 @@ class EngineEventTests(WindowTestCase):
         """switched_live selects Raw, unchecks record and hides demo indicators.
 
         The dummy-mode values stay behind: the live camera starts from its
-        defaults (it has no saved profile here).
+        defaults, and with camera profiles off neither is saved.
 
         Args: None.
         Returns: None.
@@ -3226,8 +3227,8 @@ class EngineEventTests(WindowTestCase):
         self.assertEqual(self.engine.settings().gain_db, 0.0)
         self.assertEqual(self.window.gain.value(), 0.0)
         self.assertTrue(self.log.has("starts from its defaults"))
-        demo = json.loads(FakeSettings.store["profiles/demo/DEMO1"])  # kept apart
-        self.assertEqual(demo["settings"]["gain_db"], 7.0)
+        self.assertFalse([key for key in FakeSettings.store  # camera profiles are off
+                          if key.startswith(qt_app.profiles.PROFILE_PREFIX)])
 
     def test_switch_failed_warns_and_keeps_demo(self):
         """switch_failed warns the user and stays in demo mode.
@@ -3905,6 +3906,61 @@ class MultiCameraTests(unittest.TestCase):
         self.assertTrue(all(engine._stop.is_set() for engine in engines))
         self.assertTrue(self.window.wait_for_engines(5.0))
 
+    def test_auto_exposure_button_runs_on_every_processing_camera(self):
+        """The button asks each processing camera's engine and names the skipped ones.
+
+        Args: None.
+        Returns: None.
+        """
+        window = self.window
+        active = [channel for channel in self.channels if channel.active]
+        self.assertTrue(active)
+        patches = [mock.patch.object(channel.engine, "request") for channel in active]
+        requests = [patcher.start() for patcher in patches]
+        for patcher in patches:
+            self.addCleanup(patcher.stop)
+        window.auto_exposure_button.click()
+        for request in requests:
+            request.assert_called_once_with("auto_exposure")
+        message = window.statusBar().currentMessage()
+        self.assertIn("Auto exposure running on " + active[0].label, message)
+        idle = [channel for channel in self.channels if not channel.active]
+        self.assertIn("skipped: " + idle[0].label, message)
+        self.assertTrue(self.log.has("Auto exposure running on"))
+        with mock.patch.object(window, "channels", []):
+            window.auto_exposure_all()
+        self.assertEqual(window.statusBar().currentMessage(),
+                         "Auto exposure: no camera is processing.")
+        with mock.patch.object(window, "channels", active):
+            window.auto_exposure_all()
+        self.assertNotIn("skipped", window.statusBar().currentMessage())
+        self.assertFalse(window.auto_exposure_button.toolTip() == "")
+
+    def test_auto_exposure_steps_move_only_the_displayed_sliders(self):
+        """A step moves the shown camera's sliders without echoing them back;
+        another camera's final step only reports in the status bar.
+
+        Args: None.
+        Returns: None.
+        """
+        window = self.window
+        current = window.current
+        other = next(channel for channel in self.channels if channel is not current)
+        with mock.patch.object(current.engine, "update_settings") as update:
+            window._handle_event(current, "auto_exposure", AutoExposureStep(
+                4321.0, 2.5, 180.0, 0.0, False, False, "Auto exposure: 4321 µs"))
+            update.assert_not_called()
+        self.assertEqual(window.exposure.value(), 4321.0)
+        self.assertAlmostEqual(window.gain.value(), 2.5)
+        window._handle_event(current, "auto_exposure", AutoExposureStep(
+            4321.0, 2.5, 204.0, 0.0, True, True, "Auto exposure done: 4321 µs"))
+        self.assertIn("Auto exposure done: 4321 µs", window.statusBar().currentMessage())
+        window._handle_event(other, "auto_exposure", AutoExposureStep(
+            9000.0, 0.0, 30.0, 0.0, True, False, "Auto exposure stopped: too dark"))
+        self.assertEqual(window.exposure.value(), 4321.0)
+        self.assertEqual(window.statusBar().currentMessage(),
+                         f"{other.label}: Auto exposure stopped: too dark")
+
 
 KEY1 = "profiles/demo/DEMO1"
 KEY2 = "profiles/demo/DEMO2"
@@ -4028,7 +4084,7 @@ class ProfileWindowTests(unittest.TestCase):
         w.noise_reduction.spin.setValue(20)
         w.mode_group.buttons()[2].click()
         w.invert.setChecked(True)
-        w.scaling.setCurrentText(qt_app.SCALING_MODES[0])
+        w.scaling.setCurrentText(qt_app.SCALING_MODES[1])  # Auto stretch, not the default
         w.smoothing_combo.setCurrentText("Median")
         self.display(1)
         self.assertEqual(second.profile(), second.default_profile())
@@ -4036,7 +4092,7 @@ class ProfileWindowTests(unittest.TestCase):
                          (8000, 0, 0))
         self.assertEqual(self.checked_mode(), "Raw")
         self.assertFalse(w.invert.isChecked())
-        self.assertEqual(w.scaling.currentText(), qt_app.SCALING_MODES[1])
+        self.assertEqual(w.scaling.currentText(), qt_app.SCALING_MODES[0])  # Fixed gain
         self.assertIn("Settings of Synthetic camera (DEMO2)", w.profile_label.text())
         w.labview_button.setChecked(True)
         w.gain.spin.setValue(12.0)
@@ -4045,7 +4101,7 @@ class ProfileWindowTests(unittest.TestCase):
         s = first.profile().settings
         self.assertEqual((s.exposure_us, s.gain_db, s.noise_reduction, s.mode, s.invert,
                           s.scale_range, s.smoothing_method, s.flip_horizontal),
-                         (12000, 6.0, 20, "Reference", True, False, "Median", False))
+                         (12000, 6.0, 20, "Reference", True, True, "Median", False))
         self.assertIsNone(first.labview_saved)
         self.assertFalse(w.labview_button.isChecked())
         self.assertEqual((w.exposure.value(), w.gain.value()), (12000, 6.0))
@@ -6198,8 +6254,8 @@ class CaptureWindowTests(unittest.TestCase):
         self.assertEqual(window.scaling.currentText(), "Fixed gain")
         self.assertTrue(window.difference_gain.isEnabled())
         self.assertFalse(window.clip.isEnabled())
-        self.assertFalse(window.labview_button.isChecked())  # off: the noise pipeline
-        self.assertEqual(window.mode_group.checkedButton().text(), "Reference")
+        self.assertFalse(window.labview_button.isChecked())  # off: processing off
+        self.assertEqual(window.mode_group.checkedButton().text(), "Raw")
         self.assertTrue(window.report_label.isHidden())
         window.show_channel(self.flir)
         for widget in (window.exposure, window.gain, window.fps):
@@ -6208,19 +6264,19 @@ class CaptureWindowTests(unittest.TestCase):
             self.assertNotIn("Simulated", widget.toolTip())
             self.assertIn("Now:", widget.toolTip())
         self.assertTrue(window.single_field.isHidden())
-        self.assertEqual(window.scaling.currentText(), "Auto stretch")
-        self.assertFalse(window.difference_gain.isEnabled())
-        self.assertTrue(window.clip.isEnabled())
+        self.assertEqual(window.scaling.currentText(), "Fixed gain")  # every camera
+        self.assertTrue(window.difference_gain.isEnabled())
+        self.assertFalse(window.clip.isEnabled())
         self.assertFalse(window.labview_button.isChecked())
         window.show_channel(self.usb)
-        window.labview_button.setChecked(True)  # the VI's flow: no noise pipeline
+        window.labview_button.setChecked(True)  # the VI's flow
         s = self.usb.engine.settings()
         self.assertEqual((s.mode, s.average_frames_first, s.ref_frames, s.smoothing),
                          ("Reference", False, 1, 0))
         window.labview_button.setChecked(False)  # back to the analog camera's own
         s = self.usb.engine.settings()
         self.assertEqual((s.mode, s.scale_range, s.auto_reference, s.average_frames_first,
-                          s.smoothing_method), ("Reference", False, True, True, "Oriented"))
+                          s.smoothing_method), ("Raw", False, True, True, "Oriented"))
 
     def test_single_field_checkbox_updates_engine(self):
         """Unticking the field toggle switches the engine to full frames.

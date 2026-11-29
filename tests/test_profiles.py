@@ -149,8 +149,8 @@ class DefaultProfileTests(unittest.TestCase):
             self.assertFalse(profile.labview_flow)
             self.assertIsNone(profile.labview_saved)
 
-    def test_an_analog_camera_starts_with_the_noise_pipeline(self):
-        """Reference view and Fixed gain, the noise pipeline on, the LabVIEW flow off.
+    def test_an_analog_camera_starts_with_processing_off(self):
+        """Raw view and Fixed gain, every processing step off, the LabVIEW flow off.
 
         Args: None.
         Returns: None.
@@ -159,20 +159,23 @@ class DefaultProfileTests(unittest.TestCase):
         self.assertFalse(profile.labview_flow)
         self.assertIsNone(profile.labview_saved)
         s = profile.settings
-        self.assertEqual(s.mode, "Reference")
+        self.assertEqual(s.mode, "Raw")
         self.assertFalse(s.scale_range)
         self.assertEqual((s.average, s.average_frames_first, s.ref_frames,
-                          s.smoothing_method), (4, True, 16, "Oriented"))
+                          s.smoothing, s.difference_gain, s.min_range),
+                         (1, True, 1, 0, 42.0, 0))
+        self.assertEqual(s, profiles.default_profile(FLIR).settings)
 
-    def test_another_capture_device_keeps_its_own_settings(self):
-        """An unrecognised video device gets the analog floor but no LabVIEW flow.
+    def test_another_capture_device_starts_like_every_camera(self):
+        """An unrecognised video device gets no sensitivity floor and no LabVIEW flow.
 
         Args: None.
         Returns: None.
         """
         profile = profiles.default_profile(WEBCAM)
         self.assertIsNone(profile.labview_saved)
-        self.assertEqual(profile.settings.min_range, 30)
+        self.assertEqual(profile.settings.min_range, 0)
+        self.assertEqual(profile.settings, profiles.default_profile(FLIR).settings)
 
 
 class SummaryTests(unittest.TestCase):
@@ -188,9 +191,12 @@ class SummaryTests(unittest.TestCase):
                          "exposure 8000 µs, gain 0 dB, 30 fps, Raw view")
         analog = profiles.default_profile(ANALOG)
         self.assertEqual(profiles.summary(analog),
+                         "exposure 8000 µs, gain 0 dB, 30 fps, Raw view")
+        reference = replace(analog.settings, mode="Reference")
+        self.assertEqual(profiles.summary(profiles.Profile(reference, None)),
                          "exposure 8000 µs, gain 0 dB, 30 fps, Reference view")
-        flow = profiles.Profile(analog.settings,
-                                {key: getattr(analog.settings, key) for key in LABVIEW_FLOW})
+        flow = profiles.Profile(reference,
+                                {key: getattr(reference, key) for key in LABVIEW_FLOW})
         self.assertEqual(profiles.summary(flow),
                          "exposure 8000 µs, gain 0 dB, 30 fps, Reference view, LabVIEW flow")
 
@@ -368,7 +374,7 @@ class ParseProfileTests(unittest.TestCase):
             "gamma": 9.0, "fps": 25, "record": True}})
         s = profile.settings
         self.assertEqual((s.gain_db, s.average, s.mode, s.invert, s.gamma),
-                         (0.0, 4, "Raw", False, 1.0))
+                         (0.0, 1, "Raw", False, 1.0))
         self.assertEqual(s.fps, 25.0)
         self.assertFalse(s.record)  # never restored, even when a store holds it
         self.assertEqual(len(self.log.lines), 5)
@@ -679,12 +685,15 @@ class PresetTests(unittest.TestCase):
         self.store[profiles.preset_key("Old")] = json.dumps(
             {"name": "Old", "settings": {"exposure_us": 20000, "palette": "Jet",
                                          "gamma": "bright"}})
-        analog = profiles.default_profile(ANALOG)
+        # Every camera now starts the same, so the target's own values are set here.
+        analog = profiles.Profile(replace(profiles.default_profile(ANALOG).settings,
+                                          mode="Reference", average=4), None)
         loaded = self.profiles.load_preset("Old", analog)
         self.assertEqual(loaded.settings.exposure_us, 20000.0)
         self.assertEqual(loaded.settings.gamma, analog.settings.gamma)
-        self.assertEqual(loaded.settings.mode, "Reference")  # the analog default
-        self.assertFalse(loaded.labview_flow)  # the analog default since the noise pipeline
+        self.assertEqual(loaded.settings.mode, "Reference")  # the target's value
+        self.assertEqual(loaded.settings.average, 4)  # the target's value
+        self.assertFalse(loaded.labview_flow)  # the analog default
 
 
 if __name__ == "__main__":
