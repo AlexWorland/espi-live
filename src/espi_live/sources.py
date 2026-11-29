@@ -58,29 +58,31 @@ def auto_open_order(infos):
     return flir + adapters + phones
 
 
-def make_session(log, info, exposure_us=8000.0, gain_db=0.0, fps=30.0):
+def make_session(log, info, exposure_us=8000.0, gain_db=0.0, fps=30.0, binning=1):
     """Create the session that opens one camera.
 
     Args: log has a write(message) method; info is the camera's CameraInfo;
         exposure_us, gain_db and fps are the starting settings (ignored for
-        a capture device, which has nothing adjustable).
+        a capture device, which has nothing adjustable); binning is a FLIR
+        camera's sensor binning (1 = full resolution; other sources ignore it).
     Returns: An unopened CaptureSession, IPhoneSession or CameraSession.
     """
     if info.kind == "capture":
         return capture.CaptureSession(log, info)
     if info.kind == "iphone":
         return iphone.IPhoneSession(log, info, exposure_us, gain_db, fps)
-    return camera.CameraSession(log, info.serial, exposure_us, gain_db, fps)
+    return camera.CameraSession(log, info.serial, exposure_us, gain_db, fps, binning)
 
 
-def open_first_live(log, exposure_us=8000.0, gain_db=0.0, fps=30.0):
+def open_first_live(log, exposure_us=8000.0, gain_db=0.0, fps=30.0, binning=1):
     """Open the first FLIR camera, else a recognised capture adapter or iPhone.
 
     Used to leave demo mode. Unsupported video devices are never tried.
 
     Args: log has a write(message) method; exposure_us, gain_db and fps are
         written when the FLIR camera opens, so it starts at the engine's
-        current settings rather than the hard-coded defaults.
+        current settings rather than the hard-coded defaults; binning is the
+        FLIR camera's sensor binning (1 = full resolution).
     Returns: An opened session. Raises the last failed attempt's error when
         nothing opens, so a capture adapter's actionable message (close
         WinTV / Hauppauge Capture) is the one the user sees; every failed
@@ -91,9 +93,9 @@ def open_first_live(log, exposure_us=8000.0, gain_db=0.0, fps=30.0):
                   + iphone.main_lenses(iphone.list_iphones(log)))
     error = None
     for info in candidates:
-        session = (camera.CameraSession(log, None, exposure_us, gain_db, fps)
+        session = (camera.CameraSession(log, None, exposure_us, gain_db, fps, binning)
                    if info is None else
-                   make_session(log, info, exposure_us, gain_db, fps))
+                   make_session(log, info, exposure_us, gain_db, fps, binning))
         try:
             session.open()
             return session

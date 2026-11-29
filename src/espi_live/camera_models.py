@@ -162,3 +162,42 @@ class CameraIdentity:
             notes.append(f"{part.text} has not been tested with this viewer; "
                          "using the limits it reports.")
         return notes
+
+
+# The full-resolution Mono8 image of models whose size is known before the
+# camera opens (the default ROI, which is what the viewer streams), so the
+# startup dialog can estimate USB bandwidth.
+STREAM_SIZES = {
+    "BFS-U3-63S4M": (3072, 2048),
+    "BFS-U3-200S6M": (5472, 3648),
+}
+# What one USB 3 (5 Gb/s) host controller carries in practice for image
+# data; cameras on the same controller share it.
+USB3_CONTROLLER_MB_S = 380.0
+# Above this total the startup dialog warns that frames may be dropped.
+USB3_WARNING_MB_S = 300.0
+
+
+def stream_size(model):
+    """Look up a FLIR model's full-resolution image size before it opens.
+
+    Args: model is the CameraInfo model text (for example "Blackfly S
+        BFS-U3-63S4M").
+    Returns: (width, height) in pixels, or None for an unknown model.
+    """
+    text = (model or "").upper()
+    return next((size for key, size in STREAM_SIZES.items() if key in text), None)
+
+
+def bandwidth_mb_s(size, binning, fps):
+    """Estimate a Mono8 stream's image payload.
+
+    Args: size is (width, height) at full resolution, or None; binning is
+        the binning factor; fps is the frame rate.
+    Returns: Megabytes per second (10^6 bytes), or None when size is None.
+    """
+    if size is None:
+        return None
+    width, height = size
+    factor = max(1, int(binning))
+    return (width // factor) * (height // factor) * float(fps) / 1e6

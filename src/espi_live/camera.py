@@ -222,6 +222,68 @@ def set_float(nodemap, name, value):
     return False
 
 
+def set_int(nodemap, name, value):
+    """Clamp, align and set an available GenICam integer value.
+
+    Args: nodemap is the camera map; name identifies the node; value is the
+        requested integer, clamped to the node's range and rounded down to
+        its increment.
+    Returns: True if set, or False when unsupported or read-only.
+    """
+    node = PySpin.CIntegerPtr(nodemap.GetNode(name))
+    if not (PySpin.IsReadable(node) and PySpin.IsWritable(node)):
+        return False
+    low, high = int(node.GetMin()), int(node.GetMax())
+    step = max(1, int(node.GetInc()))
+    value = min(max(int(value), low), high)
+    node.SetValue(low + (value - low) // step * step)
+    return True
+
+
+def apply_binning(log, nodemap, factor):
+    """Bin the sensor by a factor in both directions, at the full field of view.
+
+    Binning (or decimation, when a model offers only that) cuts each frame's
+    size, and with it the USB bandwidth, by factor squared while keeping the
+    whole sensor area in view. Averaging keeps the brightness of a binned
+    frame comparable to a full one. Call it before BeginAcquisition: the
+    image size cannot change while the camera streams. Factor 1 is written
+    too, so a camera left binned by an earlier session returns to full size.
+
+    Args: log is an AppLog or PrefixedLog; nodemap is the camera map; factor
+        is the binning factor (1 = full resolution).
+    Returns: The factor applied (1 when the camera cannot bin).
+    """
+    factor = max(1, int(factor))
+    applied = 1
+    for prefix in ("Binning", "Decimation"):
+        try:
+            if not (PySpin.IsWritable(PySpin.CIntegerPtr(
+                    nodemap.GetNode(f"{prefix}Horizontal")))):
+                continue
+            if prefix == "Binning":
+                set_enum(nodemap, "BinningSelector", "All")
+                for axis in ("Horizontal", "Vertical"):
+                    set_enum(nodemap, f"Binning{axis}Mode", "Average")
+            for axis in ("Horizontal", "Vertical"):
+                set_int(nodemap, f"{prefix}{axis}", factor)
+            applied = read_int(nodemap, f"{prefix}Horizontal") or 1
+            break
+        except PySpin.SpinnakerException as exc:
+            log.warning(f"Could not set {prefix.lower()} {factor}: {exc}")
+    if factor > 1 and applied != factor:
+        log.warning(f"Camera cannot bin by {factor}; using {applied}.")
+    # The full (binned) sensor area: offsets first, so the size can grow.
+    try:
+        for name in ("OffsetX", "OffsetY"):
+            set_int(nodemap, name, 0)
+        for name in ("Width", "Height"):
+            set_int(nodemap, name, read_int(nodemap, f"{name}Max"))
+    except PySpin.SpinnakerException as exc:
+        log.warning(f"Could not reset the image size: {exc}")
+    return applied
+
+
 def readable_float_node(nodemap, name):
     """Find a readable floating-point node for limits or live readback.
 
@@ -308,13 +370,14 @@ def read_identity(cam):
         height=read_int(device, "SensorHeight") or read_int(device, "HeightMax"))
 
 
-def configure_camera(cam, log, exposure_us=8000.0, gain_db=0.0, fps=30.0):
+def configure_camera(cam, log, exposure_us=8000.0, gain_db=0.0, fps=30.0, binning=1):
     """Configure Mono8 continuous preview at a starting exposure, gain and rate.
 
     Args: cam is an initialized PySpin camera; log reports unsupported writes;
         exposure_us, gain_db and fps are written to ExposureTime, Gain and
         AcquisitionFrameRate. Omitted, they are the viewer defaults
-        (8000 µs, 0 dB, 30 fps).
+        (8000 µs, 0 dB, 30 fps). binning is the resolution choice (1 = full
+        sensor; 2 or 4 bin the sensor, see apply_binning).
     Returns: The camera's GenICam node map.
     """
     nodemap = cam.GetNodeMap()
@@ -322,6 +385,11 @@ def configure_camera(cam, log, exposure_us=8000.0, gain_db=0.0, fps=30.0):
                         ("AcquisitionMode", "Continuous"),
                         ("ExposureAuto", "Off"), ("GainAuto", "Off")):
         try_setting(log, nodemap, set_enum, name, value)
+    applied = apply_binning(log, nodemap, binning)
+    width, height = read_int(nodemap, "Width"), read_int(nodemap, "Height")
+    if width and height:
+        log.write(f"Resolution: {width} × {height}"
+                  + (f" (binned {applied} × {applied})" if applied > 1 else " (full sensor)"))
     try_setting(log, nodemap, set_float, "ExposureTime", exposure_us)
     try_setting(log, nodemap, set_float, "Gain", gain_db)
     try_setting(log, nodemap, set_bool, "AcquisitionFrameRateEnable", True)
@@ -336,13 +404,15 @@ class CameraSession:
 
     interlaced = False  # FLIR cameras deliver progressive frames
 
-    def __init__(self, log, serial=None, exposure_us=8000.0, gain_db=0.0, fps=30.0):
+    def __init__(self, log, serial=None, exposure_us=8000.0, gain_db=0.0, fps=30.0,
+                 binning=1):
         """Initialize empty camera handles for a connection attempt.
 
         Args: log is an AppLog or PrefixedLog for diagnostics; serial picks
             a camera by DeviceSerialNumber, or None for the first camera;
             exposure_us, gain_db and fps are applied when the camera opens
-            (8000 µs, 0 dB and 30 fps when omitted).
+            (8000 µs, 0 dB and 30 fps when omitted); binning is the sensor
+            binning factor written before acquisition starts (1 = full size).
         Returns: None.
         """
         self.log = log
@@ -350,6 +420,7 @@ class CameraSession:
         self.exposure_us = exposure_us
         self.gain_db = gain_db
         self.fps = fps
+        self.binning = binning
         self.info = None
         self.system = None
         self.cam_list = None
@@ -385,7 +456,8 @@ class CameraSession:
             self.initialized = True
             self.identity = read_identity(self.cam)
             self.nodemap = configure_camera(
-                self.cam, self.log, self.exposure_us, self.gain_db, self.fps)
+                self.cam, self.log, self.exposure_us, self.gain_db, self.fps,
+                self.binning)
             self.cam.BeginAcquisition()
             self.acquiring = True
         except Exception:

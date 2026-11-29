@@ -57,7 +57,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QApplication, 
                                QTextEdit, QToolBar, QToolButton, QToolTip,
                                QVBoxLayout, QWidget)
 
-from espi_live import (camera, camera_reports, capture_uploads, codex, control,
+from espi_live import (camera, camera_models, camera_reports, capture_uploads, codex, control,
                        daq, error_reports, feedback, iphone, log_uploads, paths,
                        phase, profiles, simulation, source_code, step_tuning,
                        tips, ui_scale, updater)
@@ -4472,6 +4472,159 @@ class TipLabel(FixedLabel):
             self.clicked.emit()
         elif event.button() == Qt.RightButton:
             self.dismissed.emit()
+
+
+# The startup dialog's resolution choices: (label, binning factor).
+RESOLUTION_CHOICES = (("Full", 1), ("Half (2 × 2 binning)", 2), ("Quarter (4 × 4 binning)", 4))
+
+
+class StartupCameraDialog(QDialog):
+    """Ask for each camera's frame rate and resolution before acquisition starts.
+
+    Two USB 3 cameras usually share one host controller, which carries about
+    camera_models.USB3_CONTROLLER_MB_S of image data; the dialog shows each
+    camera's estimated stream and the total, and warns before it is too much.
+    Only the choices are made here: the cameras open after it closes.
+    """
+
+    def __init__(self, channels, parent=None):
+        """Build one row per FLIR camera or iPhone.
+
+        Args: channels is the list of startup Channel objects; rows start
+            from each channel's saved settings; parent is None at startup.
+        Returns: None.
+        """
+        super().__init__(parent)
+        self.setWindowTitle("Camera frame rate and resolution")
+        self.setMinimumWidth(ui_scale.px(640))
+        self.rows = []  # (channel, fps spin, resolution combo or None, size, rate label)
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Choose each camera's frame rate and resolution before acquisition "
+            "starts. Cameras on the same USB 3 controller share about "
+            f"{camera_models.USB3_CONTROLLER_MB_S:g} MB/s; a lower rate or a binned "
+            "resolution keeps two cameras from dropping frames. Binning keeps the "
+            "whole field of view at fewer pixels. Exposure and gain stay adjustable "
+            "in the Camera section; the resolution applies when a camera opens.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        grid = QGridLayout()
+        for column, text in enumerate(("Camera", "Frame rate", "Resolution", "USB data")):
+            title = QLabel(f"<b>{text}</b>")
+            grid.addWidget(title, 0, column)
+        for row, channel in enumerate(self.choosable(channels), start=1):
+            settings = channel.settings
+            fps = QDoubleSpinBox()
+            fps.setRange(1.0, camera.CAMERA_RANGES["AcquisitionFrameRate"][1])
+            fps.setDecimals(1)
+            fps.setSingleStep(1.0)
+            fps.setSuffix(" fps")
+            fps.setValue(max(1.0, settings.fps))
+            size = (camera_models.stream_size(channel.info.model)
+                    if channel.info.kind == "spinnaker" else None)
+            resolution = None
+            if channel.info.kind == "spinnaker":
+                resolution = QComboBox()
+                for label, factor in RESOLUTION_CHOICES:
+                    if size is not None:
+                        label += f" · {size[0] // factor} × {size[1] // factor}"
+                    resolution.addItem(label, factor)
+                factors = [factor for _, factor in RESOLUTION_CHOICES]
+                resolution.setCurrentIndex(
+                    factors.index(settings.binning) if settings.binning in factors else 0)
+                resolution.currentIndexChanged.connect(self.update_total)
+                grid.addWidget(resolution, row, 2)
+            else:
+                grid.addWidget(QLabel("set on the phone"), row, 2)
+            rate = QLabel()
+            fps.valueChanged.connect(self.update_total)
+            grid.addWidget(QLabel(channel.label), row, 0)
+            grid.addWidget(fps, row, 1)
+            grid.addWidget(rate, row, 3)
+            self.rows.append((channel, fps, resolution, size, rate))
+        layout.addLayout(grid)
+        self.total = QLabel()
+        self.total.setWordWrap(True)
+        layout.addWidget(self.total)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok)
+        buttons.button(QDialogButtonBox.Ok).setText("Start cameras")
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+        self.update_total()
+
+    @staticmethod
+    def choosable(channels):
+        """Pick the cameras whose rate the dialog sets.
+
+        Args: channels is a list of Channel.
+        Returns: The FLIR cameras and iPhones among them, in order (capture
+            adapters run at their own fixed rate and size).
+        """
+        return [channel for channel in channels
+                if not channel.demo_source and channel.info.kind in ("spinnaker", "iphone")]
+
+    def binning(self, resolution):
+        """Read a row's binning factor.
+
+        Args: resolution is the row's QComboBox, or None for an iPhone.
+        Returns: The factor (1 when there is no choice).
+        """
+        return 1 if resolution is None else int(resolution.currentData())
+
+    def update_total(self, *_):
+        """Refresh each camera's estimated USB data and the warning.
+
+        Args: _ is the changed control's value, ignored.
+        Returns: None.
+        """
+        total, known = 0.0, True
+        for channel, fps, resolution, size, rate in self.rows:
+            mb_s = camera_models.bandwidth_mb_s(size, self.binning(resolution), fps.value())
+            if mb_s is None:
+                known = known and channel.info.kind != "spinnaker"
+                rate.setText("—")
+            else:
+                total += mb_s
+                rate.setText(f"{mb_s:.0f} MB/s")
+        text = f"Total: about {total:.0f} MB/s" + ("" if known else " (plus cameras of unknown size)")
+        if total > camera_models.USB3_WARNING_MB_S:
+            text += (f". That is close to or over what one USB 3 controller carries "
+                     f"(~{camera_models.USB3_CONTROLLER_MB_S:g} MB/s): expect dropped "
+                     "frames and timeouts unless the cameras are on separate "
+                     "controllers. Lower a frame rate or choose a binned resolution.")
+            self.total.setStyleSheet("color:#c62828; font-weight:bold;")
+        else:
+            self.total.setStyleSheet("")
+        self.total.setText(text)
+
+    def apply(self, log):
+        """Write the chosen rate and resolution into each camera's settings.
+
+        Args: log is the shared AppLog; each choice is logged.
+        Returns: None.
+        """
+        for channel, fps, resolution, size, _rate in self.rows:
+            binning = self.binning(resolution)
+            channel.settings = replace(channel.settings, fps=float(fps.value()),
+                                       binning=binning)
+            detail = "" if resolution is None else f", {resolution.currentText()}"
+            log.write(f"{channel.label}: starting at {fps.value():g} fps{detail}.")
+
+
+def choose_startup_settings(channels, log):
+    """Ask for the cameras' frame rate and resolution before any opens.
+
+    Args: channels is the list of startup Channel objects; log is the
+        shared AppLog.
+    Returns: None; the dialog's choices are written into each channel's
+        settings (a closed dialog keeps the shown values too, so a camera
+        never starts from values the user did not see).
+    """
+    dialog = StartupCameraDialog(channels)
+    if not dialog.rows:
+        return
+    dialog.exec()
+    dialog.apply(log)
 
 
 class WhatsNewDialog(QDialog):
@@ -10209,7 +10362,8 @@ def run(force_demo=False, check_updates=True, demo_cameras=1, log_level=None,
         store = profiles.ProfileStore(QSettings("ESPI", "espi_live"), log)
         if not force_demo:
             try:
-                channels = open_camera_channels(log, store)
+                channels = open_camera_channels(
+                    log, store, choose=lambda found: choose_startup_settings(found, log))
             except Exception as exc:
                 error_reports.caught(log, exc, "camera_startup", "Camera startup unavailable")
                 answer = QMessageBox.question(

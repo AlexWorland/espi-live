@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-11-29 — Choose frame rate and resolution before the cameras start
+
+### Previous state
+
+- Cameras started at their saved frame rate and always at full resolution. With two cameras on one USB 3 controller (a 6.3 MP and a 20 MP Blackfly) the streams could exceed what the controller carries, giving dropped frames and acquisition timeouts.
+
+### Current state
+
+- At startup, before any camera acquires, a **Camera frame rate and resolution** window lists every FLIR camera (and iPhone) with its frame rate and, for FLIR cameras, a resolution: **Full**, **Half (2 × 2 binning)** or **Quarter (4 × 4 binning)**. Binning keeps the whole field of view at fewer pixels (averaged, so brightness stays comparable). Each row shows the estimated USB data rate and the window totals them, in red with advice when the total nears what one USB 3 controller carries (~380 MB/s).
+- The choices start from each camera's saved settings and are saved with its profile. The resolution applies whenever that camera opens (including when processing is turned on later); the log records the resulting image size. Demo mode and capture adapters skip the window.
+
 ## 2026-11-29 — No NumPy type warning when the GPU view starts on Windows
 
 ### Previous state
