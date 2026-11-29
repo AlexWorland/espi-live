@@ -1167,7 +1167,7 @@ class IPhoneEngineTests(CameraEngineCase):
                           path="00008110-001A2B3C4D5E801E")
         self.link = phone_socket()
 
-        def make(log, info_, exposure_us, gain_db, fps):
+        def make(log, info_, exposure_us, gain_db, fps, binning=1):
             """Build the session with a fake connector.
 
             Args: as sources.make_session.

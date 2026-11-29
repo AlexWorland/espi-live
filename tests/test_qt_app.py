@@ -3884,7 +3884,7 @@ class MultiCameraTests(unittest.TestCase):
         self.assertEqual([c.info.serial for c in window.channels], ["111", "222"])
         self.assertIs(window.channels[0], shown)
         self.assertEqual(shown.engine.tag, "111")
-        self.assertFalse(window.channels[1].active)
+        self.assertTrue(window.channels[1].active)  # the second camera starts for split view
         self.assertFalse(demo_two.active)
         self.assertIn(demo_two, window.retired_channels)
         self.assertEqual(window.camera_combo.itemText(1), "BFS (222)")
@@ -5805,14 +5805,14 @@ class PhoneWindowTests(unittest.TestCase):
         self.links = []
         real_make = sources.make_session
 
-        def make(log, info, exposure_us=8000.0, gain_db=0.0, fps=30.0):
+        def make(log, info, exposure_us=8000.0, gain_db=0.0, fps=30.0, binning=1):
             """Give iPhones a scripted link; other cameras their real session.
 
             Args: as sources.make_session.
             Returns: An unopened session.
             """
             if info.kind != "iphone":
-                return real_make(log, info, exposure_us, gain_db, fps)
+                return real_make(log, info, exposure_us, gain_db, fps, binning)
             return iphone.IPhoneSession(log, info, exposure_us, gain_db, fps,
                                         connector=self.connect)
 
@@ -6008,7 +6008,7 @@ class PhoneLensWindowTests(unittest.TestCase):
         self.links = {}
         real_make = sources.make_session
 
-        def make(log, info, exposure_us=8000.0, gain_db=0.0, fps=30.0):
+        def make(log, info, exposure_us=8000.0, gain_db=0.0, fps=30.0, binning=1):
             """Give the phone a scripted link that greets as the app does.
 
             Args: as sources.make_session.
