@@ -1407,8 +1407,8 @@ python -m espi_live</code></pre>
             and recordings never show it.</li>
           <li><strong>Split two streams</strong> — show two cameras side by
             side, each pane named with its camera; click a pane to make that
-            camera the one the controls edit. Needs two processing cameras;
-            see <a href="#two-streams">Two streams at once</a>.</li>
+            camera the one the controls edit. Needs two processing cameras,
+            and turns on by itself when a second camera starts; see <a href="#two-streams">Two streams at once</a>.</li>
           <li><strong>Overlay two streams</strong> — blend two cameras into
             one image (the average of the two grey levels), for example the
             front and the back of a sample.</li>
@@ -1428,6 +1428,13 @@ python -m espi_live</code></pre>
           adds three ways to see two of them at the same time — for example
           the front and the back of one sample. Each needs two processing
           cameras; with one camera the actions are greyed out.</p>
+        <p>With two cameras connected, the second one starts processing on
+          its own at startup and split view turns on. Whenever a second camera
+          starts processing (its Process box ticked), split view turns on;
+          when only one camera is left processing, split view turns off and
+          that camera fills the whole image area. Turning split view off by
+          hand while two cameras run keeps it off until the number of
+          processing cameras changes.</p>
         <ul>
           <li><strong>Split two streams</strong> — the image area becomes two
             panes side by side. The left pane is the displayed camera (the
@@ -1435,9 +1442,14 @@ python -m espi_live</code></pre>
             processing camera. Each pane is named at its top left. Clicking
             a pane makes that camera the displayed one, so the panes swap:
             the camera you clicked takes the controls with it. Freeze,
-            Save, Record and the view buttons apply to the displayed
-            camera; the other pane keeps live updating while its camera
-            processes.</li>
+            Save and Record apply to the displayed camera; the other pane
+            keeps live updating while its camera processes. The toolbar
+            shows two sets of view buttons, each headed by its camera's
+            serial: the first (<strong>Raw</strong>, <strong>Previous</strong>,
+            <strong>Reference</strong>) changes the left pane's camera, the
+            second changes the right pane's camera, so each camera can show
+            a different view. The second set also appears while the second
+            stream window is open.</li>
           <li><strong>Overlay two streams</strong> — one image showing the
             average of the two cameras' displayed grey levels (each shown
             exactly as it would be alone, then blended half and half). If

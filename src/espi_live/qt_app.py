@@ -761,6 +761,11 @@ MODE_TIPS = {
               "Needs the piezo driver applied in Devices > NI DAQ; the camera "
               "then starts in this view. F takes a new phase reference."),
 }
+# The second camera's own view buttons, shown while two streams are on screen.
+SECOND_VIEW_MODES = ("Raw", "Previous", "Reference")
+SECOND_MODE_TIP = ("This set changes the second camera: the right-hand pane in "
+                   "split view, or the second stream window. The set before it "
+                   "changes the displayed camera.")
 
 
 def format_tooltip(*parts):
@@ -5672,11 +5677,15 @@ class MainWindow(QMainWindow):
         stack.addWidget(self.view_caption, 1, 0, Qt.AlignTop | Qt.AlignLeft)
         stack.addWidget(self.second_caption, 1, 1, Qt.AlignTop | Qt.AlignLeft)
         stack.addWidget(self.frozen_banner, 1, 0, Qt.AlignTop | Qt.AlignHCenter)
+        # Column 1 (the second pane) only gets space in split view: an empty
+        # grid column with a stretch factor would still take half the width.
         stack.setColumnStretch(0, 1)
-        stack.setColumnStretch(1, 1)
+        stack.setColumnStretch(1, 0)
         stack.setRowStretch(1, 1)
+        self.image_grid = stack
         self.setCentralWidget(center)
         self.display_mode = "single"  # or "split" or "overlay": how two streams show
+        self.active_streams = 0  # processing cameras at the last _stream_follow
         self.second_channel = None  # the Channel the second pane (or window) shows
         self.second_sequence = None  # (sequences) last drawn for the second stream
         self.stream_window = None  # the second stream window, built on first use
@@ -5735,6 +5744,9 @@ class MainWindow(QMainWindow):
         if self.whats_new is not None:
             # After the window is on screen, so the notes appear in front of it.
             QTimer.singleShot(0, self._show_whats_new)
+        # Once the event loop runs: main() starts the opened camera's engine
+        # after building the window, and a second camera starts after it.
+        QTimer.singleShot(0, self._start_second_camera)
 
     def showEvent(self, event):
         """Fit the window to its screen and follow that screen from now on.
@@ -5993,6 +6005,11 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.simple_ui_button)
         bar.addSeparator()
 
+        # With two streams on screen each camera gets its own view buttons,
+        # each set headed by its camera's serial (see _sync_mode_sets).
+        self.mode_camera_label = QLabel()
+        self.mode_camera_action = bar.addWidget(self.mode_camera_label)
+        self.mode_camera_action.setVisible(False)
         self.mode_group = QButtonGroup(self)
         for mode in VIEW_MODES:
             button = QPushButton(mode)
@@ -6014,6 +6031,19 @@ class MainWindow(QMainWindow):
         self.raw_difference_button.toggled.connect(self.set_raw_difference)
         bar.addWidget(self.raw_difference_button)
         self._sync_raw_difference(s.raw_difference)
+        self.second_mode_actions = [bar.addSeparator()]
+        self.second_mode_label = QLabel()
+        self.second_mode_actions.append(bar.addWidget(self.second_mode_label))
+        self.second_mode_group = QButtonGroup(self)
+        for mode in SECOND_VIEW_MODES:
+            button = QPushButton(mode)
+            button.setCheckable(True)
+            set_tooltip(button, MODE_TIPS[mode], SECOND_MODE_TIP)
+            self.second_mode_group.addButton(button)
+            self.second_mode_actions.append(bar.addWidget(button))
+        self.second_mode_group.buttonClicked.connect(self._second_mode_clicked)
+        for action in self.second_mode_actions:
+            action.setVisible(False)
         bar.addSeparator()
 
         self.record_button = QPushButton("Record AVI")
@@ -7939,6 +7969,7 @@ class MainWindow(QMainWindow):
             self.log.write(f"Processing off: {channel.label} (settings kept)")
             channel.stop()
         self._sync_cameras()
+        self._stream_follow()
 
     def _load_settings(self, s, limits):
         """Show a camera's settings and limits without sending them back.
@@ -8130,6 +8161,7 @@ class MainWindow(QMainWindow):
             if info.serial != channel.info.serial]
         self._track_profiles()
         self._rebuild_cameras()
+        self._start_second_camera()
 
     def wait_for_engines(self, timeout):
         """Wait until every camera has been released.
@@ -9379,6 +9411,48 @@ class MainWindow(QMainWindow):
         self.split_action.blockSignals(False)
         self.overlay_action.blockSignals(False)
         self._show_captions()
+        self._sync_mode_sets()
+
+    def _second_mode_clicked(self, button):
+        """Change the second camera's view from its own set of buttons.
+
+        Args: button is the clicked QPushButton (its text is the view).
+        Returns: None.
+        """
+        channel = self.second_channel
+        if channel is not None and channel.engine is not None:
+            channel.engine.update_settings(mode=button.text())
+
+    def _sync_mode_sets(self):
+        """Show a second set of view buttons while two streams are on screen.
+
+        Each set is headed by its camera's serial: the first set is the
+        displayed camera (the left pane), the second the other stream. The
+        second set's checked button follows that camera's own view, so a
+        change made elsewhere (a profile, the LabVIEW flow) shows here too.
+
+        Args: None.
+        Returns: None.
+        """
+        channel = self.second_channel
+        two = (channel is not None and channel.engine is not None and
+               (self.display_mode != "single" or self.stream_window is not None))
+        self.mode_camera_action.setVisible(two)
+        for action in self.second_mode_actions:
+            action.setVisible(two)
+        if not two:
+            return
+        self.mode_camera_label.setText(f" {self.current.info.serial} ")
+        self.mode_camera_label.setToolTip(f"View of {self.current.label}")
+        self.second_mode_label.setText(f" {channel.info.serial} ")
+        self.second_mode_label.setToolTip(f"View of {channel.label}")
+        settings = channel.engine.settings()
+        # An exclusive group cannot uncheck every button (Phase view has none here).
+        self.second_mode_group.setExclusive(False)
+        for button in self.second_mode_group.buttons():
+            button.setChecked(button.text() == settings.mode)
+            button.setEnabled(not settings.raw_difference)
+        self.second_mode_group.setExclusive(True)
 
     def set_display_mode(self, mode):
         """Show one stream, two split panes, or two streams overlaid.
@@ -9395,6 +9469,7 @@ class MainWindow(QMainWindow):
         self.second_sequence = None
         self.drawn_sequence = 0
         self.second_view.setVisible(mode == "split")
+        self.image_grid.setColumnStretch(1, 1 if mode == "split" else 0)
         if mode == "single":
             if previous != "single":
                 self.log.write("Hiding the second stream.")
@@ -9439,6 +9514,40 @@ class MainWindow(QMainWindow):
         self._sync_stream_actions()
         if self.stream_window is not None:
             self.stream_window.set_channel(self.second_channel)
+        # Split view follows the number of processing cameras: on when a
+        # second one starts, off (the one camera filling the image area)
+        # when only one is left. Turning it off by hand with two running
+        # holds until that number changes.
+        before, self.active_streams = self.active_streams, len(self._active_channels())
+        if self.active_streams < 2:
+            self.set_display_mode("single")
+        elif before < 2 and self.display_mode == "single" and self.stream_window is None:
+            self.set_display_mode("split")
+
+    def _start_second_camera(self):
+        """Start a second connected camera so both show in split view.
+
+        Runs when the cameras are listed (startup, a switch to live
+        capture). Only one camera opens at startup; with another one
+        connected that can stream alongside it (supported, not another
+        lens of the same phone), its processing is turned on, and
+        _stream_follow then splits the image area.
+
+        Args: None.
+        Returns: None.
+        """
+        if self.closing or len(self._active_channels()) != 1:
+            return
+        for channel in self.channels:
+            if channel.active or not channel.supported or \
+                    channel.shares_device(self.current):
+                continue
+            self.log.write(f"Two cameras connected: processing on {channel.label} "
+                           "for split view")
+            channel.start()
+            self._sync_cameras()
+            self._stream_follow()
+            return
 
     def _draw_second(self):
         """Draw the second pane's newest frame.
@@ -9643,6 +9752,7 @@ class MainWindow(QMainWindow):
             self.log_view.appendPlainText(text.rstrip("\n"))
         self.poll_daq()  # the drive for demo cameras and the piezo for the Phase view
         self._refresh_camera_entries()
+        self._sync_mode_sets()
         self._follow_frame_rate()
         self._sync_step_monitor()
         self._show_piezo_debug()

@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-11-29 — Two cameras: split view on its own, view buttons for each camera
+
+### Previous state
+
+- With two cameras connected only the first one started; the second had to be ticked under Process and split view chosen from the View menu.
+- The Raw, Previous and Reference buttons only changed the displayed camera. To change the other pane's view you had to click that pane first, which swapped the panes.
+- With one camera the image only used the left half of the image area: the empty right-hand pane column kept its share of the width. When the second camera stopped during split view, its pane stayed empty instead of the remaining camera taking the whole area.
+
+### Current state
+
+- With two cameras connected, the second one starts processing at startup (and after **Switch to live capture**) and split view turns on. Ticking a second camera's Process box also turns split view on. When only one camera is processing, split view turns off and that camera fills the whole image area. Another lens of the same iPhone and unsupported video devices are not started.
+- While two streams are on screen (split, overlay or the second stream window), the toolbar shows a second set of **Raw / Previous / Reference** buttons. Each set is headed by its camera's serial: the first changes the displayed (left) camera, the second the other one.
+
 ## 2026-11-29 — Settings for every connected camera in the Camera section
 
 ### Previous state
