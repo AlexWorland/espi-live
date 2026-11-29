@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-11-29 — Every launch starts with processing off
+
+### Previous state
+
+- Every camera started with the noise pipeline on: **Average N** 4 (camera frames averaged before the difference), a 16-frame reference, the **Oriented** speckle filter at 11 px, and Auto stretch (the analog camera: Reference view with Fixed gain and a sensitivity floor of 30). A camera's saved profile brought back whatever processing it was last left with.
+
+### Current state
+
+- At every launch every camera, the analog one included, starts in Raw view with its processing off: Average N 1, a one-frame reference (still captured by itself in Reference view), speckle filter width 0, Fixed gain 42× instead of Auto stretch, no sensitivity floor. Raw, Previous and Reference show plain frames and plain differences until you turn processing on.
+- Saved camera profiles are switched off for now: nothing a camera was left with comes back at the next launch, and the log says `Saved camera profiles are off`. Profiles saved by earlier versions stay in the settings store, unused. Named presets still save and apply.
+- Exposure (8000 µs), gain (0 dB), frame rate (30 fps) and recording defaults are unchanged. The displayed frame rate is the full camera rate from the start, since no frames are averaged.
+
 ## 2026-11-29 — Two cameras: split view on its own, view buttons for each camera
 
 ### Previous state

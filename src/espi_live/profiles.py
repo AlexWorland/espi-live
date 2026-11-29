@@ -6,9 +6,14 @@ values and every processing and display control) plus its LabVIEW-flow state
 profile is saved under a key of its own (profile_key), so a change made to
 one camera never reaches another, and a camera that comes back starts with
 its own last values. A camera with nothing saved starts from
-default_profile: the default noise pipeline, LabVIEW flow off. A saved
-profile keeps its own values, so a camera that has been used keeps the
-processing it was left with when the defaults change.
+default_profile: processing off, LabVIEW flow off. A saved profile keeps
+its own values, so a camera that has been used keeps the processing it was
+left with when the defaults change.
+
+Camera profiles are switched off for now (CAMERA_PROFILES): the window's
+stores neither restore nor save them, so every camera starts fresh, from
+its defaults, at every launch. Entries saved by earlier builds stay in the
+store untouched. Presets still work.
 
 A preset is the same snapshot saved under a name the user chose. It belongs
 to no camera: applying it changes only the displayed camera's profile, with
@@ -50,6 +55,10 @@ from espi_live.processing import (MAX_DENOISE_PERCENT, MAX_FRAMES_BACK,
 FORMAT = 1
 PROFILE_PREFIX = "profiles/"
 PRESET_PREFIX = "presets/"
+# False: the window neither restores nor saves camera profiles, so every
+# launch starts each camera from its defaults (processing off). Presets are
+# unaffected. True brings back per-camera profiles.
+CAMERA_PROFILES = False
 # Never saved: a camera must never come back recording.
 TRANSIENT_FIELDS = frozenset({"record"})
 PERSISTED_FIELDS = tuple(field.name for field in fields(Settings)
@@ -161,7 +170,7 @@ def default_profile(info, demo=False):
 
     Args: info is the camera's CameraInfo; demo is True for a synthetic source.
     Returns: A Profile: engine.default_settings for the camera (exposure
-        8000 µs, gain 0 dB, 30 fps, the default noise pipeline), with the
+        8000 µs, gain 0 dB, 30 fps, Raw view, processing off), with the
         LabVIEW flow off for every camera, analog included.
     """
     return Profile(default_settings(None if demo else info), None)
@@ -386,15 +395,18 @@ def clamp_to_limits(settings, limits):
 class ProfileStore:
     """Read and write camera profiles and named presets in an injected store."""
 
-    def __init__(self, store, log=None):
+    def __init__(self, store, log=None, camera_profiles=True):
         """Wrap a settings store.
 
         Args: store has value, setValue, remove and allKeys (QSettings, or a
-            test double); log is an AppLog-like object or None.
+            test double); log is an AppLog-like object or None;
+            camera_profiles False makes load_profile find nothing and
+            save_profile write nothing (presets are unaffected).
         Returns: None.
         """
         self.store = store
         self.log = log
+        self.camera_profiles = camera_profiles
         self._written = {}  # key -> the JSON text the store holds (read or written)
         self._seen = {}  # key -> the JSON text seen by the last save_when_settled
 
@@ -405,8 +417,11 @@ class ProfileStore:
 
         Args: key is its profile_key; defaults is its default Profile, used
             for anything missing or invalid.
-        Returns: A Profile, or None when nothing (readable) is saved.
+        Returns: A Profile, or None when nothing (readable) is saved or
+            camera profiles are off.
         """
+        if not self.camera_profiles:
+            return None
         text = self.store.value(key)
         if text is None:
             return None
@@ -428,11 +443,12 @@ class ProfileStore:
         """Write a camera's profile now, when it differs from what is stored.
 
         Args: key is the profile_key; profile is the Profile to keep.
-        Returns: True when the store was written.
+        Returns: True when the store was written (never while camera
+            profiles are off).
         """
         text = profile.dumps()
         self._seen[key] = text
-        if self._written.get(key) == text:
+        if not self.camera_profiles or self._written.get(key) == text:
             return False
         self.store.setValue(key, text)
         self._written[key] = text
