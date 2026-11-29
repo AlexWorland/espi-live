@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-11-29 — Settings for every connected camera in the Camera section
+
+### Previous state
+
+- The Camera section showed one set of exposure, gain and frame-rate sliders, "Settings of" the displayed camera only. To change another camera you had to display it first.
+
+### Current state
+
+- With several cameras connected, the Camera section lists a **Settings of <camera>** entry for every other camera, with its own Exposure, Gain and Requested FPS sliders, whether it is processing, and a **Display** button. A change goes to that camera alone: at once if it is processing, otherwise when it starts. It is saved with that camera's profile. The main sliders still edit the displayed camera. Capture adapters show that their values are fixed by the device.
 ## 2026-11-29 — Choose frame rate and resolution before the cameras start
 
 ### Previous state
