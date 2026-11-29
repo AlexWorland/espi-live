@@ -3,12 +3,11 @@ name: Quick release
 # A release without the test gate, for quick builds. It runs the same Windows
 # PyInstaller build, smoke test and packaging as "Release" (build-binaries.yml)
 # but skips the test suite, the 100% coverage check and the native update
-# tests, so a build is out in minutes. It runs on every push to main (every
-# merged pull request), which is deliberate while the project is in active
-# development: delete the `push:` trigger below to go back to starting it by
-# hand only. It can also be started by hand from any branch (Actions > Quick
-# release > Run workflow, "Use workflow from"); only a push to main is
-# automatic, and it is always a full release with GitHub's generated notes.
+# tests, so a build is out in minutes. It runs only when started by hand, from
+# any branch (Actions > Quick release > Run workflow, "Use workflow from"); it
+# no longer runs on every merge into main. To make it automatic again, add
+# `push: branches: [main]` back under `on:` (the publish job already treats a
+# push as "publish", since a push has no inputs).
 #
 # It publishes like "Release" does. By default it makes a full release tagged
 # vX.Y.Z (the version the draft release proposes, else the next patch) and
@@ -27,8 +26,6 @@ name: Quick release
 #
 # Keep the build, smoke test and packaging steps in step with build-binaries.yml.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       notes:
