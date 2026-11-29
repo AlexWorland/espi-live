@@ -9,14 +9,15 @@ import numpy as np
 
 from espi_live.processing import (MAX_BRIGHTNESS_GAIN, MAX_DENOISE_PERCENT,
                                   MAX_DENOISE_STRENGTH, MAX_FRAMES_BACK,
-                                  NOISE_MARGIN, PEAK_SLICES,
+                                  MAX_MEDIAN_WIDTH, NOISE_MARGIN, PEAK_SLICES,
                                   ESPIProcessor, NoiseCalibration, PeakHold,
                                   RangeTracker, apply_gain, apply_levels,
-                                  denoise_strength, display_lut,
+                                  denoise_strength, display_lut, embed_region,
                                   even_out_brightness, local_normalize,
-                                  normalize_min_max, reject_outliers,
-                                  single_field, stretch_contrast,
-                                  stretch_levels, watermark_demo)
+                                  normalize_min_max, polygon_region,
+                                  reject_outliers, single_field,
+                                  stretch_contrast, stretch_levels,
+                                  watermark_demo)
 
 
 class NormalizeTests(unittest.TestCase):
@@ -518,6 +519,165 @@ class FringeEnhancementTests(unittest.TestCase):
         self.assertLess(int(curve[64]), 64)
         self.assertGreater(int(curve[192]), 192)
         self.assertEqual(int(display_lut(brightness=10)[0]), 10)
+
+
+
+class MaskedStretchTests(unittest.TestCase):
+    """stretch_contrast measuring its range on a region mask only."""
+
+    def test_exact_stretch_measures_the_mask_and_maps_every_pixel(self):
+        """With no clipping the range comes from the masked pixels alone.
+
+        Pixels outside the mask are still mapped: below the range they
+        become 0, above it 255, and a level inside it lands proportionally.
+
+        Args: None.
+        Returns: None.
+        """
+        image = np.array([[0, 50, 75], [100, 250, 75]], np.uint8)
+        mask = np.array([[0, 255, 0], [255, 0, 0]], np.uint8)
+        scaled, low, high = stretch_contrast(image, 0, mask)
+        self.assertEqual((low, high), (50, 100))
+        self.assertEqual(scaled.dtype, np.uint8)
+        np.testing.assert_array_equal(scaled, [[0, 0, 128], [255, 255, 128]])
+
+    def test_a_constant_masked_area_becomes_zeros(self):
+        """One level inside the mask gives zeros, whatever lies outside it.
+
+        Args: None.
+        Returns: None.
+        """
+        image = np.array([[0, 50], [100, 250]], np.uint8)
+        mask = np.array([[0, 255], [0, 0]], np.uint8)
+        scaled, low, high = stretch_contrast(image, 0, mask)
+        self.assertEqual((low, high), (50, 50))
+        self.assertFalse(scaled.any())
+
+
+# A rectangle over the middle of a 200 x 100 frame: columns 50-149, rows 20-79.
+RECTANGLE = ((0.25, 0.2), (0.75, 0.2), (0.75, 0.8), (0.25, 0.8))
+# A triangle with its base on row 20 and its apex at (100, 79).
+TRIANGLE = ((0.25, 0.2), (0.75, 0.2), (0.5, 0.8))
+
+
+class PolygonRegionTests(unittest.TestCase):
+    """polygon_region's padded bounding box and cropped mask."""
+
+    def test_without_a_filter_the_box_hugs_the_corners(self):
+        """A rectangle with no speckle filter fills a box ending past its corners.
+
+        Args: None.
+        Returns: None.
+        """
+        bounds, mask = polygon_region((100, 200), RECTANGLE, 0, "Gaussian")
+        self.assertEqual(bounds, (50, 20, 150, 80))
+        self.assertEqual((mask.shape, mask.dtype), ((60, 100), np.uint8))
+        self.assertTrue((mask == 255).all())
+
+    def test_the_box_is_padded_by_half_the_filter_width(self):
+        """The padding gives the filter real neighbours; the mask stays the polygon.
+
+        An even width rounds up to the next odd one, and the median filter's
+        width is capped at MAX_MEDIAN_WIDTH.
+
+        Args: None.
+        Returns: None.
+        """
+        for smoothing, method, pad in ((11, "Gaussian", 5), (10, "Gaussian", 5),
+                                       (11, "Oriented", 5),
+                                       (11, "Median", MAX_MEDIAN_WIDTH // 2)):
+            with self.subTest(smoothing=smoothing, method=method):
+                bounds, mask = polygon_region((100, 200), RECTANGLE, smoothing, method)
+                self.assertEqual(bounds, (50 - pad, 20 - pad, 150 + pad, 80 + pad))
+                self.assertEqual(mask.shape, (60 + 2 * pad, 100 + 2 * pad))
+                self.assertEqual(int(mask[0, 0]), 0)  # padding lies outside
+                self.assertEqual(int(mask[pad, pad]), 255)  # the first corner
+                self.assertEqual(int(np.count_nonzero(mask)), 60 * 100)
+
+    def test_the_box_never_leaves_the_frame(self):
+        """Corners on the frame edge clip the padded box to the frame.
+
+        Args: None.
+        Returns: None.
+        """
+        bounds, mask = polygon_region((100, 200), ((0.0, 0.0), (1.0, 0.0), (0.5, 1.0)),
+                                      11, "Gaussian")
+        self.assertEqual(bounds, (0, 0, 200, 100))
+        self.assertEqual(mask.shape, (100, 200))
+        self.assertEqual((int(mask[0, 0]), int(mask[0, 199])), (255, 255))
+        self.assertEqual((int(mask[99, 100]), int(mask[99, 0])), (255, 0))
+
+    def test_the_mask_marks_only_the_polygon(self):
+        """A triangle's mask covers its inside, not the rest of its box.
+
+        Args: None.
+        Returns: None.
+        """
+        bounds, mask = polygon_region((100, 200), TRIANGLE, 0, "Gaussian")
+        self.assertEqual(bounds, (50, 20, 150, 80))
+        self.assertEqual(int(mask[0, 50]), 255)  # the base
+        self.assertEqual(int(mask[59, 50]), 255)  # the apex
+        self.assertEqual((int(mask[59, 0]), int(mask[59, 99])), (0, 0))
+
+
+class EmbedRegionTests(unittest.TestCase):
+    """embed_region placing a cropped result back into the full frame."""
+
+    def test_the_crop_lands_at_its_bounds_with_zeros_around_it(self):
+        """Without a mask the whole crop is copied and the rest stays zero.
+
+        Args: None.
+        Returns: None.
+        """
+        bounds, mask = polygon_region((100, 200), TRIANGLE, 0, "Gaussian")
+        full = embed_region(np.full(mask.shape, 9, np.uint8), bounds, (100, 200))
+        self.assertEqual((full.shape, full.dtype), ((100, 200), np.uint8))
+        self.assertTrue((full[20:80, 50:150] == 9).all())
+        self.assertEqual(int(np.count_nonzero(full)), 60 * 100)
+
+    def test_a_mask_keeps_only_the_polygon_and_the_dtype(self):
+        """A deep crop keeps its float values inside the polygon only.
+
+        Args: None.
+        Returns: None.
+        """
+        bounds, mask = polygon_region((100, 200), TRIANGLE, 0, "Gaussian")
+        full = embed_region(np.full(mask.shape, 7.5, np.float32), bounds, (100, 200), mask)
+        self.assertEqual((full.shape, full.dtype), ((100, 200), np.float32))
+        self.assertEqual(float(full[79, 100]), 7.5)  # the apex
+        self.assertEqual(float(full[79, 50]), 0.0)  # inside the box, outside the triangle
+        self.assertEqual(int(np.count_nonzero(full)), int(np.count_nonzero(mask)))
+
+
+class RegionDifferenceTests(unittest.TestCase):
+    """ESPIProcessor.difference on a cropped frame (a polygon's bounds)."""
+
+    def test_reference_view_subtracts_the_matching_part_of_the_reference(self):
+        """The full-frame reference is cut to the bounds before subtracting.
+
+        Args: None.
+        Returns: None.
+        """
+        proc = ESPIProcessor()
+        reference = np.arange(48, dtype=np.uint8).reshape(6, 8)
+        proc.set_reference(reference, 0.0)
+        crop = np.full((2, 3), 40, np.uint8)
+        result = proc.difference(crop, "Reference", bounds=(2, 1, 5, 3))
+        np.testing.assert_array_equal(result, 40 - reference[1:3, 2:5])
+
+    def test_a_crop_that_does_not_match_its_bounds_gives_zeros(self):
+        """Bounds of another size, or no reference yet, give a blank difference.
+
+        Args: None.
+        Returns: None.
+        """
+        proc = ESPIProcessor()
+        crop = np.full((2, 3), 40, np.uint8)
+        self.assertFalse(proc.difference(crop, "Reference", bounds=(2, 1, 5, 3)).any())
+        proc.set_reference(np.arange(48, dtype=np.uint8).reshape(6, 8), 0.0)
+        result = proc.difference(crop, "Reference", bounds=(0, 0, 4, 4))
+        self.assertEqual(result.shape, crop.shape)
+        self.assertFalse(result.any())
 
 
 if __name__ == "__main__":

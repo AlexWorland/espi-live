@@ -8447,6 +8447,35 @@ class ViewClickAndOutlineTests(unittest.TestCase):
         paint_box.assert_called_once_with(painter.return_value)
         painter.return_value.end.assert_called_once()
 
+    def test_gl_view_overlays_a_region_without_a_pixel_square(self):
+        """A saved region or a draft with corners is drawn even with no box outlined.
+
+        Args: None.
+        Returns: None.
+        """
+        view = qt_app.GLImageView()
+        self.addCleanup(view.deleteLater)
+        view.context = mock.MagicMock()
+        view.program, view.vao = mock.MagicMock(), mock.MagicMock()
+        view.image_texture, view.lut_texture = 7, 9
+        view.show_packet(make_packet(), np.zeros((256, 3), np.uint8), "k")
+        view.texture_shape, view.pending = (48, 64), None
+        with mock.patch.object(qt_app, "QPainter") as painter, \
+                mock.patch.object(view, "paint_polygon") as paint_polygon:
+            view.start_polygon()  # a draft with no corners yet: nothing to draw
+            view.paintGL()
+            painter.assert_not_called()
+            view.polygon_draft.append((0.5, 0.5))
+            view.paintGL()
+            self.assertEqual(painter.call_count, 1)
+            view.set_polygon(((0.1, 0.1), (0.9, 0.1), (0.5, 0.9)))
+            view.paintGL()
+        self.assertIsNone(view.box)
+        self.assertEqual(painter.call_count, 2)
+        self.assertEqual(paint_polygon.call_count, 2)
+        paint_polygon.assert_called_with(painter.return_value)
+        self.assertEqual(painter.return_value.end.call_count, 2)
+
 
 class PixelGridTests(unittest.TestCase):
     """PixelGrid paints shaded, numbered cells, rendered offscreen."""

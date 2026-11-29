@@ -1577,7 +1577,7 @@ class GLImageView(ViewNavigation, QOpenGLWidget):
         gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         self.vao.release()
         self.program.release()
-        if self.box is not None:
+        if self.box is not None or self.polygon or self.polygon_draft:
             painter = QPainter(self)  # after the GL drawing, on top of it
             self.paint_box(painter)
             self.paint_polygon(painter)

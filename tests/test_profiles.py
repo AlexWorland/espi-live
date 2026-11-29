@@ -688,5 +688,86 @@ class PresetTests(unittest.TestCase):
         self.assertFalse(loaded.labview_flow)  # off by default on every camera
 
 
+
+class CleanPolygonTests(unittest.TestCase):
+    """Checks of a stored region outline (the polygon setting)."""
+
+    def test_stored_corners_become_float_tuples(self):
+        """A JSON list of pairs, or a tuple of pairs, becomes float tuples.
+
+        Args: None.
+        Returns: None.
+        """
+        expected = ((0.0, 0.0), (1.0, 0.0), (0.5, 1.0))
+        for value in ([[0, 0], [1, 0], [0.5, 1]], ((0, 0), (1, 0), (0.5, 1)),
+                      [(0, 0), [1, 0], (0.5, 1)]):
+            with self.subTest(value=value):
+                cleaned = profiles.clean_polygon(value)
+                self.assertEqual(cleaned, expected)
+                self.assertTrue(all(isinstance(c, float) for point in cleaned
+                                    for c in point))
+        self.assertEqual(profiles.clean_value("polygon", [[0, 0], [1, 0], [0.5, 1]]),
+                         expected)
+
+    def test_no_corners_means_the_whole_frame(self):
+        """An empty list or tuple is no region.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertEqual(profiles.clean_polygon([]), ())
+        self.assertEqual(profiles.clean_polygon(()), ())
+
+    def test_bad_outlines_are_refused(self):
+        """Not a list, a corner that is not two numbers in 0..1, or too few corners.
+
+        Args: None.
+        Returns: None.
+        """
+        corners = [[0, 0], [1, 0]]
+        cases = [("0,0 1,0 0.5,1", "not a list"), (None, "not a list"),
+                 ({"x": 1}, "not a list")]
+        cases += [(corners + [bad], "not a pair of numbers")
+                  for bad in ([0.5], [0.5, 1, 0], 0.5, "ab", [True, 0], [0.5, "1"],
+                              [float("nan"), 0], [0, float("inf")], [1.5, 0],
+                              [0, -0.1])]
+        cases += [([[0, 0]], "at least 3"), (corners, "at least 3")]
+        for value, message in cases:
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, message):
+                    profiles.clean_polygon(value)
+
+    def test_a_saved_region_survives_a_round_trip(self):
+        """A profile's region is written as JSON and read back as tuples.
+
+        Args: None.
+        Returns: None.
+        """
+        log = ListLog()
+        polygon = ((0.1, 0.2), (0.9, 0.2), (0.5, 0.8))
+        profile = profiles.Profile(replace(Settings(), polygon=polygon), None)
+        read = profiles.parse_profile(profile.dumps(),
+                                      profiles.default_profile(DEMO, demo=True), log)
+        self.assertEqual(read.settings.polygon, polygon)
+        self.assertEqual(log.lines, [])
+
+    def test_a_bad_stored_region_falls_back_to_the_whole_frame(self):
+        """A region with a corner off the image is dropped, with a log line.
+
+        Args: None.
+        Returns: None.
+        """
+        log = ListLog()
+        text = json.dumps({"settings": {"polygon": [[0.1, 0.2], [2, 0.2], [0.5, 0.8]],
+                                        "average": 3}})
+        read = profiles.parse_profile(text, profiles.default_profile(DEMO, demo=True),
+                                      log, "Saved settings demo")
+        self.assertEqual(read.settings.polygon, ())
+        self.assertEqual(read.settings.average, 3)  # the rest is still read
+        self.assertEqual(len(log.lines), 1)
+        self.assertIn("polygon", log.lines[0])
+        self.assertIn("using the default ()", log.lines[0])
+
+
 if __name__ == "__main__":
     unittest.main()
