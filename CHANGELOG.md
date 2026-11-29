@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-11-29 — No NumPy type warning when the GPU view starts on Windows
+
+### Previous state
+
+- On Windows each GPU image view logged `RuntimeWarning: A numpy array of type 8 (NPY_ULONG) was passed to a function expecting type 6 (NPY_UINT)` when it was created (and again when a second stream view opened), because the texture-name array used `np.uint32`, which NumPy maps to C `unsigned long` on Windows.
+
+### Current state
+
+- The texture-name arrays use `np.uintc` (C `unsigned int`, what `glGenTextures`/`glDeleteTextures` take) on every platform, so the warning is gone. Display behavior is unchanged.
+
 ## 2026-11-24 — Measure a region of the sample
 
 ### Previous state

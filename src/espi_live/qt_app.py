@@ -1478,7 +1478,7 @@ class GLImageView(ViewNavigation, QOpenGLWidget):
             raise RuntimeError(f"Shader build failed: {self.program.log()}")
         self.vao = QOpenGLVertexArrayObject(self)
         self.vao.create()
-        names = np.zeros(2, dtype=np.uint32)
+        names = np.zeros(2, dtype=np.uintc)
         gl.glGenTextures(2, names)
         self.image_texture, self.lut_texture = int(names[0]), int(names[1])
         for texture, minify, magnify in (
@@ -1500,7 +1500,7 @@ class GLImageView(ViewNavigation, QOpenGLWidget):
         Returns: None.
         """
         self.makeCurrent()
-        names = np.array([self.image_texture, self.lut_texture], dtype=np.uint32)
+        names = np.array([self.image_texture, self.lut_texture], dtype=np.uintc)
         self.context().functions().glDeleteTextures(2, names)
         self.doneCurrent()
 
