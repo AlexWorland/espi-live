@@ -983,15 +983,16 @@ python -m espi_live</code></pre>
           noise</strong> with the drive off to measure it. No preset changes
           exposure, gain, frame rate or recording, and each turns off the
           fringe-enhancement and display controls it does not use.</p>
-        <p><strong>The default noise pipeline.</strong> Every camera, the
-          analog one included, starts with <strong>Average camera frames, then
-          subtract</strong> on and <strong>Average N</strong> 4 (camera and
-          capture noise fall by half before the difference), a 16-frame
-          reference that Reference view captures by itself, and the
-          <strong>Oriented</strong> speckle filter at 11 px. A camera with a
-          saved profile keeps what it was left with; <strong>Reset camera to
-          defaults…</strong> brings the pipeline in. For the full frame rate,
-          set Average N to 1.</p>
+        <p><strong>Processing starts off.</strong> At every launch, every
+          camera, the analog one included, starts in Raw view with its
+          processing off, so Raw, Previous and Reference show plain frames and
+          plain differences: <strong>Average N</strong> 1 (no averaging), a
+          one-frame reference that Reference view captures by itself, speckle
+          filter width 0 and <strong>Scaling</strong> on Fixed gain 42× (no
+          Auto stretch, no sensitivity floor). To cut noise, raise Average N
+          (with <strong>Average camera frames, then subtract</strong> on, camera
+          noise falls by √N before the difference), Ref. frames and the speckle
+          filter width, or press a built-in preset.</p>
         <p><strong>LabVIEW flow</strong>, the toggle under them, switches the
           displayed camera to the processing of the LabVIEW ESPI 1.5 program
           with that program's saved defaults, the known-good flow for the Sony
@@ -1100,8 +1101,7 @@ python -m espi_live</code></pre>
             <strong>Auto stretch</strong> maps each difference frame's darkest
             and brightest pixels (after <strong>Stretch clip</strong>) to 0 and
             255, so fringes fill the display; a constant difference image maps
-            to black. The Sony XC-ST50 starts in Fixed gain, the Blackfly and
-            demo mode in Auto stretch. The status bar shows the input and scaled
+            to black. Every camera starts in Fixed gain. The status bar shows the input and scaled
             ranges, before gamma.</li>
           <li><strong>Difference gain</strong> — Fixed gain's multiplier,
             1–64×; 42× by default, the LabVIEW program's Constant, so any
@@ -1550,6 +1550,11 @@ python -m espi_live</code></pre>
         clear whose settings you are editing; pick another camera under
         <strong>Display</strong> to edit its profile instead.</p>
       <h4>Saved between runs</h4>
+      <p><strong>Saving camera profiles between runs is switched off for
+        now:</strong> every launch starts each camera from the defaults below,
+        and the log says <code>Saved camera profiles are off</code>. Profiles
+        saved by earlier versions stay in the settings store, unused. Presets
+        still save and apply. With saving switched back on:</p>
       <ul>
         <li>Each camera's profile is saved about a second after you stop
           changing it, when you switch to another camera, and when the program
@@ -1569,13 +1574,18 @@ python -m espi_live</code></pre>
           profile.</li>
         <li>A camera seen for the first time starts from the defaults in
           <a href="#defaults">Defaults and limits</a> (exposure 8000 µs,
-          gain 0 dB, 30 fps, the default noise pipeline; the LabVIEW flow is
+          gain 0 dB, 30 fps, Raw view, processing off; the LabVIEW flow is
           off, also for the analog camera, which used to start in it).
           Exposure, gain and frame rate are still clamped to what the camera
           reports.</li>
         <li><strong>Reset camera to defaults…</strong> puts the displayed
           camera back to those defaults after you confirm, and clears its saved
           profile. Other cameras and your presets do not change.</li>
+        <li><strong>Reset all controls…</strong>, just below it, does the same
+          for every connected camera at once, after you confirm: each one goes
+          back to Raw view with processing off and the LabVIEW flow off, and
+          its saved profile is cleared. Presets and a running recording do not
+          change.</li>
       </ul>
       <h4>Presets</h4>
       <p>A <strong>preset</strong> is a profile saved under a name you choose,
@@ -1623,12 +1633,12 @@ python -m espi_live</code></pre>
           fields, doubled to full height, removing the 1/60 s offset between
           fields at the cost of half the vertical detail. Differences compare
           rows woven the same way, so the offset rarely matters for ESPI.</li>
-        <li>It starts in Reference view with Fixed gain 42× and the default
-          noise pipeline: four frames averaged before the difference (which
-          also averages the capture stick's own noise and line jitter), a
-          16-frame automatic reference and the Oriented speckle filter. Fixed
-          gain, because Auto stretch would blow the capture noise (3–5 grey
-          levels) up to full-contrast grain. The <strong>LabVIEW flow</strong>
+        <li>It starts like every camera: Raw view, Fixed gain 42×, no
+          averaging, a one-frame automatic reference and no speckle filter.
+          Keep Fixed gain for it: Auto stretch would blow the capture noise
+          (3–5 grey levels) up to full-contrast grain. Raising Average N (frames
+          averaged before the difference) also averages the capture stick's
+          own noise and line jitter. The <strong>LabVIEW flow</strong>
           toggle gives the known-good LabVIEW ESPI 1.5 processing with that
           program's saved defaults instead (Fixed gain 42×, a one-frame
           automatic reference, no averaging or filters).</li>
@@ -1906,7 +1916,8 @@ python -m espi_live</code></pre>
       <p>These are the values the app starts with and the ranges its controls
         expose. The camera may clamp a value further; check the
         <strong>Applied</strong> readout. A camera with a saved profile starts
-        with its own last values instead (see
+        with its own last values instead, while saving camera profiles is on
+        (it is switched off for now; see
         <a href="#profiles">Camera profiles and presets</a>).</p>
       <div class="table-wrap">
         <table>
@@ -1931,13 +1942,13 @@ python -m espi_live</code></pre>
               <td>What the simulated drumhead does.</td></tr>
             <tr><td>Reference piezo</td><td>Off (demo only)</td><td>On / off</td>
               <td>1 Hz triangle, 1.2 µm peak to peak on the reference mirror.</td></tr>
-            <tr><td>Average N</td><td>4</td><td>1–60, step 1</td>
+            <tr><td>Average N</td><td>1 (off)</td><td>1–60, step 1</td>
               <td>Ignored in Raw view; per phase step in the Phase view.</td></tr>
             <tr><td>Rolling average</td><td>Off</td><td>On / off</td>
               <td>Updates every frame instead of one per N.</td></tr>
             <tr><td>Average camera frames, then subtract</td><td>On</td>
               <td>On / off</td><td>Average N averages frames, not differences.</td></tr>
-            <tr><td>Ref. frames</td><td>16</td><td>1–60, step 1</td>
+            <tr><td>Ref. frames</td><td>1</td><td>1–60, step 1</td>
               <td>Frames averaged into each reference; Reference view captures
                 one by itself when it has none.</td></tr>
             <tr><td>Ref. refresh</td><td>0 s (never)</td>
@@ -1945,14 +1956,13 @@ python -m espi_live</code></pre>
               <td>Recaptures the Reference periodically.</td></tr>
             <tr><td>Speckle filter</td><td>Oriented</td>
               <td>Oriented / Gaussian / Median</td><td>Median is capped at 5 px.</td></tr>
-            <tr><td>Filter width</td><td>11 px</td>
+            <tr><td>Filter width</td><td>0 px (off)</td>
               <td>0–31 px, step 1</td><td>Keep below the fringe spacing.</td></tr>
             <tr><td>Frames back</td><td>1</td><td>1–30, step 1</td>
               <td>Previous view only.</td></tr>
             <tr><td>Outlier filter</td><td>0 px (off)</td><td>0–15 px, step 1</td>
               <td>Per difference frame, before averaging.</td></tr>
-            <tr><td>Scaling</td><td>Fixed gain (analog camera); Auto stretch
-              (others)</td><td>Fixed gain / Auto stretch</td>
+            <tr><td>Scaling</td><td>Fixed gain</td><td>Fixed gain / Auto stretch</td>
               <td>Fixed multiplier, or each frame mapped to 0–255.</td></tr>
             <tr><td>Difference gain</td><td>42×</td><td>1–64×, step 0.5</td>
               <td>Fixed gain only; saturates at 255.</td></tr>
@@ -1960,7 +1970,7 @@ python -m espi_live</code></pre>
               <td>LabVIEW order.</td></tr>
             <tr><td>Average multiplier</td><td>1.0×</td><td>0.1–10×, step 0.1</td>
               <td>LabVIEW order with Average N above 1.</td></tr>
-            <tr><td>Sensitivity floor</td><td>0 (30 for video capture)</td>
+            <tr><td>Sensitivity floor</td><td>0 (off)</td>
               <td>0–128 levels</td><td>Auto stretch and Local normalization.</td></tr>
             <tr><td>Noise threshold</td><td>0 (off)</td><td>0–64 levels</td>
               <td>Right after the subtraction.</td></tr>

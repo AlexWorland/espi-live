@@ -388,10 +388,17 @@ PRESET_SAVE_TIP = (
 PRESET_DELETE_TIP = "Remove the chosen saved preset. Cameras keep their settings."
 RESET_CAMERA_TIP = (
     "Put every control of the displayed camera back to its starting values "
-    "(exposure 8000 µs, gain 0 dB, 30 fps on a FLIR camera, and the default "
-    "noise pipeline: Average N 4 on camera frames, 16 reference frames, "
-    "Oriented speckle filter) and clear its saved settings, after you "
-    "confirm. Other cameras and saved presets do not change."
+    "(exposure 8000 µs, gain 0 dB, 30 fps on a FLIR camera, Raw view and "
+    "processing off: no averaging, a one-frame reference, no speckle filter, "
+    "Fixed gain) and clear its saved settings, after you confirm. Other "
+    "cameras and saved presets do not change."
+)
+RESET_ALL_TIP = (
+    "Put every control of every connected camera back to its starting values "
+    "(exposure 8000 µs, gain 0 dB, 30 fps on a FLIR camera, Raw view and "
+    "processing off: no averaging, a one-frame reference, no speckle filter, "
+    "Fixed gain, LabVIEW flow off), after you confirm. Saved settings are "
+    "cleared; presets and recording do not change."
 )
 MESSAGE_TIP_WIDTH = 120
 # Previous and Reference views run in this order. Raw skips difference processing but still applies display gamma.
@@ -495,9 +502,8 @@ LABVIEW_FLOW_TIP = (
     "none), full frames, Fixed gain applied to each frame before averaging, and "
     "no noise reduction, speckle filter or invert. Difference gain, "
     "exposure, gain, frame rate and recording stay as they are. Off by "
-    "default: every camera starts with the noise pipeline (camera frames "
-    "averaged before the difference, an averaged reference, the Oriented "
-    "speckle filter), which the VI did not have. Turning it off puts back "
+    "default: every camera starts with its processing off (no averaging, a "
+    "one-frame reference, no speckle filter, Fixed gain). Turning it off puts back "
     "your own settings; changes made while it is on are dropped."
 )
 PRESET_TIPS = {
@@ -544,7 +550,7 @@ Processing order (Previous and Reference views):
 
 Raw view applies noise reduction and display gamma, without scaling.
 
-Analog camera (Sony XC-ST50): it starts in Reference view with Fixed gain 42× (Auto stretch would blow the camera's few grey levels of noise up to full-contrast grain) and the noise pipeline every camera gets: four frames averaged before the difference, a 16-frame automatic reference and the Oriented speckle filter. The LabVIEW flow toggle gives the LabVIEW ESPI 1.5 VI's processing with its saved defaults instead: a one-frame automatic reference, Fixed gain 42× (the VI's Constant) on each frame, no averaging or filters. Lower Difference gain when noise shows as grey grain. Gain before averaging (LabVIEW order) and Average multiplier reproduce the VI's averaging maths, including its N + 1 frames divided by N.
+Analog camera (Sony XC-ST50): it starts like every camera, in Raw view with Fixed gain 42× and its processing off (no averaging, a one-frame automatic reference, no speckle filter). Keep Fixed gain for it: Auto stretch would blow the camera's few grey levels of noise up to full-contrast grain. Raising Average N (camera frames averaged before the difference) also averages the capture noise. The LabVIEW flow toggle gives the LabVIEW ESPI 1.5 VI's processing with its saved defaults instead: a one-frame automatic reference, Fixed gain 42× (the VI's Constant) on each frame, no averaging or filters. Lower Difference gain when noise shows as grey grain. Gain before averaging (LabVIEW order) and Average multiplier reproduce the VI's averaging maths, including its N + 1 frames divided by N.
 
 Three controls that are easy to mix up:
   Noise reduction blends camera frames over time, before the difference. It removes sensor noise and keeps the speckle. It trails motion and weakens Previous-view fringes.
@@ -5589,7 +5595,8 @@ class MainWindow(QMainWindow):
         self.current = next(channel for channel in self.channels if channel.active)
         self.log = log
         self.profiles = (profile_store if profile_store is not None else
-                         profiles.ProfileStore(QSettings("ESPI", "espi_live"), log))
+                         profiles.ProfileStore(QSettings("ESPI", "espi_live"), log,
+                                               profiles.CAMERA_PROFILES))
         self.reporting = reporting
         self.report_outcomes = {}  # fingerprint -> latest error_reports.Outcome
         self.fatal_boxes = {}  # fingerprint -> (open "ESPI stopped" box, its message)
@@ -6575,9 +6582,9 @@ class MainWindow(QMainWindow):
             "steady change, such as time-averaged fringes, stays. In Previous "
             "view, Frames back then counts averages. Rolling average does not "
             "apply. Pair it with Ref. frames of N or more in Reference view, so "
-            "the reference is as quiet. On by default (the noise pipeline), "
-            "with Average N 4 and 16 reference frames; turn it off for the "
-            "full frame rate or a rolling average.")
+            "the reference is as quiet. On by default; it has no effect until "
+            "Average N is above 1 (every camera starts at 1). Turn it off for "
+            "a rolling average.")
         self.frames_first.setChecked(s.average_frames_first)
         self.frames_first.toggled.connect(self._frames_first_changed)
         add(self.frames_first)
@@ -6964,6 +6971,10 @@ class MainWindow(QMainWindow):
         set_tooltip(self.reset_camera_button, RESET_CAMERA_TIP)
         self.reset_camera_button.clicked.connect(self.reset_camera)
         add(self.reset_camera_button, basic=True)
+        self.reset_all_button = QPushButton("Reset all controls…")
+        set_tooltip(self.reset_all_button, RESET_ALL_TIP)
+        self.reset_all_button.clicked.connect(self.reset_all_controls)
+        add(self.reset_all_button, basic=True)
         self._refresh_presets()
 
     def _refresh_presets(self, select=None):
@@ -7111,6 +7122,35 @@ class MainWindow(QMainWindow):
         self.profiles.forget_profile(channel.profile_key, channel.profile())
         self.log.write(f"Camera reset to defaults: {channel.label} "
                        f"({profiles.summary(defaults)})")
+
+    def reset_all_controls(self):
+        """Put every connected camera's controls back to their defaults.
+
+        Asks first. Each camera, processing or not, gets its default
+        profile (Raw view, processing off, LabVIEW flow off) and its saved
+        profile is removed; presets stay and a running recording keeps
+        running.
+
+        Args: None.
+        Returns: None.
+        """
+        count = len(self.channels)
+        cameras = "the camera" if count == 1 else f"all {count} cameras"
+        if QMessageBox.question(
+                self, "Reset all controls?",
+                f"Put every control of {cameras} back to its starting values "
+                f"({profiles.summary(self.current.default_profile())}, processing "
+                "off) and clear their saved settings? Saved presets do not "
+                "change.") != QMessageBox.Yes:
+            return
+        for channel in self.channels:
+            defaults = channel.default_profile()
+            channel.apply_profile(defaults)
+            self.profiles.forget_profile(channel.profile_key, channel.profile())
+        self._load_settings(self.engine.settings(), self.current.limits)
+        self._refresh_camera_entries()
+        self.log.write("All controls reset to defaults: "
+                       + ", ".join(channel.label for channel in self.channels))
 
     def _track_profiles(self):
         """Count every camera's settings now in force as saved.
@@ -10655,8 +10695,13 @@ def run(force_demo=False, check_updates=True, demo_cameras=1, log_level=None,
             log.write(f"Log file: {path}")
         reporting.start(log)
         cleanup.start()
-        # Each camera's saved profile is restored before its camera opens.
-        store = profiles.ProfileStore(QSettings("ESPI", "espi_live"), log)
+        # Each camera's saved profile is restored before its camera opens,
+        # while camera profiles are on; off, every camera starts fresh.
+        store = profiles.ProfileStore(QSettings("ESPI", "espi_live"), log,
+                                      profiles.CAMERA_PROFILES)
+        if not profiles.CAMERA_PROFILES:
+            log.write("Saved camera profiles are off: every camera starts from its "
+                      "defaults (Raw view, no averaging, no speckle filter, Fixed gain).")
         if not force_demo:
             try:
                 channels = open_camera_channels(

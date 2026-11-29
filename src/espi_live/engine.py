@@ -35,7 +35,6 @@ from espi_live.diagnostics import (FrameGapMonitor, SharpnessMonitor,
                                    StreamCounterMonitor, settings_summary)
 from espi_live.camera_reports import capture_report
 from espi_live.camera import CameraSession
-from espi_live.capture_models import adapter_for
 from espi_live.phase import (CALIBRATION_SETS, DEFAULT_PHASE_FILTER,
                              DEFAULT_PHASE_STEPS, DEFAULT_SETTLE_FRAMES, NOMINAL_STEP,
                              DemoInterferometer, PhaseState, PiezoMoveError,
@@ -69,15 +68,17 @@ COMPARE_INTERVAL_S = 0.1
 RAW_DIFFERENCE = "RawDiff"
 
 
-# The default noise pipeline (every camera; the LabVIEW flow turns it off):
-# camera frames are averaged in blocks of DEFAULT_AVERAGE before they are
-# subtracted, which cuts temporal sensor and capture noise by sqrt(N) instead
-# of averaging rectified noise into a grey floor; the reference averages
-# DEFAULT_REF_FRAMES frames so its own noise is not frozen into every
-# difference; and the Oriented speckle filter smooths along the fringes.
-DEFAULT_AVERAGE = 4
-DEFAULT_REF_FRAMES = 16
-DEFAULT_SMOOTHING = 11
+# Every camera starts with its processing off, so Raw, Previous and
+# Reference show plain frames and plain differences: no frame averaging
+# (DEFAULT_AVERAGE 1), a one-frame reference (DEFAULT_REF_FRAMES 1), no
+# speckle filter (DEFAULT_SMOOTHING 0) and Fixed gain instead of Auto
+# stretch. Each can be turned on in the window. When averaging is turned on,
+# camera frames are averaged before they are subtracted (average_frames_first),
+# which cuts temporal noise by sqrt(N) instead of averaging rectified noise
+# into a grey floor; DEFAULT_SMOOTHING_METHOD is the filter a non-zero width uses.
+DEFAULT_AVERAGE = 1
+DEFAULT_REF_FRAMES = 1
+DEFAULT_SMOOTHING = 0
 DEFAULT_SMOOTHING_METHOD = "Oriented"
 
 
@@ -103,7 +104,7 @@ class Settings:
     smoothing_method: str = DEFAULT_SMOOTHING_METHOD
     frames_back: int = 1          # Previous view compares with the frame N back
     outlier_filter: int = 0       # IMAQ LowPass-style width in px, per frame; 0 = off
-    scale_range: bool = True      # True: Auto stretch; False: Fixed gain
+    scale_range: bool = False     # True: Auto stretch; False: Fixed gain
     difference_gain: float = DEFAULT_DIFFERENCE_GAIN  # Fixed gain multiplier
     gain_before_average: bool = False  # LabVIEW order: gain each frame, then average
     average_multiplier: float = 1.0    # scales the average in LabVIEW order
@@ -174,50 +175,27 @@ LABVIEW_FLOW = {
 }
 
 
-def is_analog(info):
-    """Tell whether a camera is an analog camera behind a capture adapter.
-
-    Args: info is a CameraInfo, or None for a demo or not-yet-chosen source.
-    Returns: True for a recognised capture adapter (the Sony XC-ST50 through
-        a Hauppauge USB-Live2).
-    """
-    return (info is not None and info.kind == "capture"
-            and adapter_for(info.vid, info.pid, info.model) is not None)
-
-
-# Video-capture devices start with this sensitivity floor: Auto stretch never
-# spans fewer grey levels, so their few levels of noise stay dark.
-ANALOG_MIN_RANGE = 30
-
-
 def own_settings(info):
     """Choose a camera's own starting settings, without the LabVIEW flow.
 
-    Every camera gets the default noise pipeline (Settings' defaults: camera
-    frames averaged before the difference, a multi-frame reference that is
-    captured automatically, the Oriented speckle filter). An analog camera
-    starts in Reference view with Fixed gain, as the LabVIEW ESPI 1.5 VI
-    showed it: its few levels of capture noise stay dark instead of being
-    stretched to full contrast. Other cameras and demo sources start in Raw
-    view (for aiming) with Auto stretch. Every video-capture device gets the
-    ANALOG_MIN_RANGE sensitivity floor for when Auto stretch is chosen.
-    These are also what turning the LabVIEW flow off returns to.
+    Every camera, analog and demo sources included, starts the same way:
+    Raw view, every processing step off (no frame averaging, a one-frame
+    reference, no speckle filter, Fixed gain rather than Auto stretch, no
+    sensitivity floor). These are also what turning the LabVIEW flow off
+    returns to.
 
-    Args: info is a CameraInfo, or None for a demo source.
+    Args: info is a CameraInfo, or None for a demo source (unused: every
+        camera starts the same).
     Returns: A new Settings.
     """
-    capture = info is not None and info.kind == "capture"
-    analog = is_analog(info)
-    return Settings(mode="Reference" if analog else "Raw", scale_range=not analog,
-                    min_range=ANALOG_MIN_RANGE if capture else 0)
+    return Settings()
 
 
 def default_settings(info):
     """Choose the settings a camera starts with.
 
-    Every camera, analog included, starts with its own settings and the
-    default noise pipeline. The LabVIEW flow (the VI's processing, which
-    has none of it) is a toggle in the window.
+    Every camera starts with its own settings (own_settings), processing
+    off. The LabVIEW flow is a toggle in the window.
 
     Args: info is a CameraInfo, or None for a demo source.
     Returns: A new Settings.

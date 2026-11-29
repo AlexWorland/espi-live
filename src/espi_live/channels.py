@@ -96,18 +96,12 @@ def demo_infos(count):
             for index in range(max(1, count))]
 
 
-# Sensitivity floor (grey levels) analog capture starts with. The analog chain
-# (cable, digitizer, YUV conversion) leaves about 15 levels of frame-to-frame
-# noise in a still scene, measured with a Sony XC-ST50 on a USB-Live2; twice
-# that keeps the noise dark. FLIR cameras start at 0, the original behaviour.
 def default_settings(info, demo=False):
     """Choose the starting settings for a camera.
 
     Args: info is the camera's CameraInfo; demo is True for a synthetic source.
-    Returns: A Settings: every camera starts with the default noise
-        pipeline, an analog one in Reference view with Fixed gain, and
-        every capture device's own settings carry the ANALOG_MIN_RANGE
-        sensitivity floor (see engine.default_settings and own_settings).
+    Returns: A Settings: every camera starts the same, in Raw view with
+        its processing off (see engine.default_settings and own_settings).
     """
     return source_settings(None if demo else info)
 
