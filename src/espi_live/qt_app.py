@@ -5456,9 +5456,10 @@ class StreamWindow(QWidget):
 
         Args: camera_index is the channel's position (the service resolved
             it; the displayed camera by default).
-        Returns: The reply fields: the camera, now in the Phase view.
-            Raises ControlError when no device is connected, the piezo is
-            unassigned or the checklist does not cover it.
+        Returns: The reply fields: the camera, and the view mode it is in
+            (left as it was). Raises ControlError when no device is
+            connected, the piezo is unassigned or the checklist does not
+            cover it.
         """
         controller, state, saved = self._daq_state()
         device = state["device"]
@@ -5478,7 +5479,8 @@ class StreamWindow(QWidget):
             camera_index, base, device.simulated))
         self.window.log.write(f"Control: NI DAQ: the piezo now drives camera "
                               f"{label}'s Phase view.")
-        return {"camera": label, "mode": "Phase"}
+        mode = self.caller.call(lambda: self.window.engine.settings().mode)
+        return {"camera": label, "mode": mode}
 
     def _daq_detach(self):
         """Take the piezo away from the Phase view.
@@ -9178,10 +9180,11 @@ class MainWindow(QMainWindow):
         A driver whose pairing names a camera attaches there; a camera two
         drivers name goes to Thor 1. When no driver is paired at all, Thor 1
         follows the displayed camera, as it always has. A stepper that just
-        arrived for the displayed camera makes the Phase view its view.
+        arrived for the displayed camera never changes the view mode: the
+        Phase view is only made available (its toolbar button appears).
 
         Args: arrivals is a frozenset of driver indexes whose stepper is new
-            (from _arrived), for the Phase-view auto-selection.
+            (from _arrived), for the log line.
         Returns: None.
         """
         previous = self.stepper_claims
@@ -9208,12 +9211,10 @@ class MainWindow(QMainWindow):
                               if self.current in claims else None)
         if self.current in claims and previous.get(self.current) != \
                 claims[self.current] and claims[self.current] in arrivals:
-            self.engine.update_settings(mode="Phase")
-            self._load_settings(self.engine.settings(), self.current.limits)
             stepper = self.phase_stepper
             self.log.write(f"NI DAQ piezo on {daq.output_label(daq.pget(stepper.settings, claims[self.current], 'output'))} "
-                           f"(Thor {claims[self.current]}): Phase view on "
-                           "(phase-shifting ESPI).")
+                           f"(Thor {claims[self.current]}): Phase view available "
+                           "(the view mode is left as it is).")
         self._show_phase_state()
 
     def _show_phase_state(self):
@@ -9231,8 +9232,8 @@ class MainWindow(QMainWindow):
         if stepper is None:
             self.phase_state.setText(
                 "Piezo: not connected. Assign a piezo driver in Devices > NI DAQ "
-                "(and pair it to this camera there); the Phase view then starts "
-                "by itself.")
+                "(and pair it to this camera there); the Phase view button then "
+                "appears; the view mode stays as it is.")
             return
         s = stepper.settings
         simulated = " Simulated device: nothing is driven." if stepper.simulated else ""
