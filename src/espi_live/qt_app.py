@@ -393,6 +393,13 @@ RESET_CAMERA_TIP = (
     "Fixed gain) and clear its saved settings, after you confirm. Other "
     "cameras and saved presets do not change."
 )
+RESET_ALL_TIP = (
+    "Put every control of every connected camera back to its starting values "
+    "(exposure 8000 µs, gain 0 dB, 30 fps on a FLIR camera, Raw view and "
+    "processing off: no averaging, a one-frame reference, no speckle filter, "
+    "Fixed gain, LabVIEW flow off), after you confirm. Saved settings are "
+    "cleared; presets and recording do not change."
+)
 MESSAGE_TIP_WIDTH = 120
 # Previous and Reference views run in this order. Raw skips difference processing but still applies display gamma.
 PIPELINE = ("noise reduction → (frame average) → difference (N frames back) → "
@@ -6954,6 +6961,10 @@ class MainWindow(QMainWindow):
         set_tooltip(self.reset_camera_button, RESET_CAMERA_TIP)
         self.reset_camera_button.clicked.connect(self.reset_camera)
         add(self.reset_camera_button, basic=True)
+        self.reset_all_button = QPushButton("Reset all controls…")
+        set_tooltip(self.reset_all_button, RESET_ALL_TIP)
+        self.reset_all_button.clicked.connect(self.reset_all_controls)
+        add(self.reset_all_button, basic=True)
         self._refresh_presets()
 
     def _refresh_presets(self, select=None):
@@ -7101,6 +7112,35 @@ class MainWindow(QMainWindow):
         self.profiles.forget_profile(channel.profile_key, channel.profile())
         self.log.write(f"Camera reset to defaults: {channel.label} "
                        f"({profiles.summary(defaults)})")
+
+    def reset_all_controls(self):
+        """Put every connected camera's controls back to their defaults.
+
+        Asks first. Each camera, processing or not, gets its default
+        profile (Raw view, processing off, LabVIEW flow off) and its saved
+        profile is removed; presets stay and a running recording keeps
+        running.
+
+        Args: None.
+        Returns: None.
+        """
+        count = len(self.channels)
+        cameras = "the camera" if count == 1 else f"all {count} cameras"
+        if QMessageBox.question(
+                self, "Reset all controls?",
+                f"Put every control of {cameras} back to its starting values "
+                f"({profiles.summary(self.current.default_profile())}, processing "
+                "off) and clear their saved settings? Saved presets do not "
+                "change.") != QMessageBox.Yes:
+            return
+        for channel in self.channels:
+            defaults = channel.default_profile()
+            channel.apply_profile(defaults)
+            self.profiles.forget_profile(channel.profile_key, channel.profile())
+        self._load_settings(self.engine.settings(), self.current.limits)
+        self._refresh_camera_entries()
+        self.log.write("All controls reset to defaults: "
+                       + ", ".join(channel.label for channel in self.channels))
 
     def _track_profiles(self):
         """Count every camera's settings now in force as saved.

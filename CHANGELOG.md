@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026-11-29 — Every launch starts with processing off
+## 2026-11-29 — Every launch starts with processing off; Reset all controls
 
 ### Previous state
 
@@ -10,6 +10,7 @@
 
 - At every launch every camera, the analog one included, starts in Raw view with its processing off: Average N 1, a one-frame reference (still captured by itself in Reference view), speckle filter width 0, Fixed gain 42× instead of Auto stretch, no sensitivity floor. Raw, Previous and Reference show plain frames and plain differences until you turn processing on.
 - Saved camera profiles are switched off for now: nothing a camera was left with comes back at the next launch, and the log says `Saved camera profiles are off`. Profiles saved by earlier versions stay in the settings store, unused. Named presets still save and apply.
+- New **Reset all controls…** button in the Camera section, under **Reset camera to defaults…**: after a confirmation it puts every connected camera's controls back to these defaults (LabVIEW flow off) and clears their saved settings. Presets and a running recording are kept.
 - Exposure (8000 µs), gain (0 dB), frame rate (30 fps) and recording defaults are unchanged. The displayed frame rate is the full camera rate from the start, since no frames are averaged.
 
 ## 2026-11-29 — Two cameras: split view on its own, view buttons for each camera
