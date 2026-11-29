@@ -1,10 +1,14 @@
-"""The processing many engine checks were written for: no default noise pipeline.
+"""The processing many engine checks were written for: the classic pipeline.
 
-The default Settings average camera frames before the difference, average
-16 frames into an automatic reference and run the Oriented speckle filter.
 Checks of one mechanism (one-frame references, difference averaging, the
-speckle filter widths) turn those off with CLASSIC_PIPELINE, so they test
-exactly what they name; test_noise_pipeline checks the defaults themselves.
+speckle filter widths, Auto stretch) were written for this pipeline:
+difference images averaged (not camera frames), a one-frame reference that
+F captures (no automatic one), the Gaussian filter when a width is set, and
+Auto stretch. The default Settings differ: they average camera frames when
+Average N is above 1, capture a reference by themselves, name the Oriented
+filter and use Fixed gain. CLASSIC_PIPELINE pins the classic choices, so
+those checks test exactly what they name whatever the defaults become;
+test_noise_pipeline checks the defaults themselves.
 """
 
 from espi_live.engine import Settings
@@ -16,11 +20,12 @@ CLASSIC_PIPELINE = {
     "smoothing": 0,
     "smoothing_method": "Gaussian",
     "auto_reference": False,
+    "scale_range": True,
 }
 
 
 def classic_settings(**changes):
-    """Build Settings without the default noise pipeline.
+    """Build Settings for the classic pipeline (CLASSIC_PIPELINE).
 
     Args: changes are further Settings fields to set.
     Returns: A Settings.

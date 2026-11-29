@@ -133,15 +133,18 @@ class ChannelTests(ChannelTestCase):
         self.assertTrue(self.channel(CameraInfo("DEMO1"), demo=True).demo)
         self.assertEqual(idle.engines(), [])
 
-    def test_analog_channel_starts_with_the_noise_pipeline(self):
-        """An analog channel starts in Reference view with the LabVIEW flow off.
+    def test_analog_channel_starts_with_processing_off(self):
+        """An analog channel starts in Raw view, like every camera, with the LabVIEW flow off.
 
         Args: None.
         Returns: None.
         """
         analog = self.channel(CameraInfo("video 1", "Hauppauge USB-Live2",
                                          kind="capture", vid=0x2040, pid=0xC200))
-        self.assertEqual(analog.settings.mode, "Reference")
+        self.assertEqual(analog.settings.mode, "Raw")
+        self.assertEqual((analog.settings.average, analog.settings.ref_frames,
+                          analog.settings.smoothing, analog.settings.scale_range),
+                         (1, 1, 0, False))
         self.assertTrue(analog.settings.auto_reference)
         self.assertTrue(analog.settings.average_frames_first)
         self.assertIsNone(analog.labview_saved)

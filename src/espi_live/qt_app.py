@@ -6557,8 +6557,8 @@ class MainWindow(QMainWindow):
             "rate. With Average camera frames on (the default) the camera "
             "frames are averaged before the difference instead, which lowers "
             "camera and capture noise by the square root of N; in the Phase "
-            "view each phase step averages N frames. Starts at 4; use 1 while "
-            "aligning.")
+            "view each phase step averages N frames. Starts at 1 (off); try 4 "
+            "once the fringes are aligned.")
         self.average.valueChanged.connect(
             lambda v: self.engine.update_settings(average=int(v)))
         add(self.average, "Average N")
@@ -6597,7 +6597,7 @@ class MainWindow(QMainWindow):
             "several frames quiets it. The old reference stays in use until the new "
             "one is complete, and the status bar counts the frames. Use 1 for a fast "
             "camera with little noise; try 8–30 for a noisy or analog camera, with "
-            "the object still. Starts at 16 (about half a second at 30 fps); "
+            "the object still. Starts at 1; 16 is about half a second at 30 fps. "
             "Reference view captures one automatically when it has none.")
         self.ref_frames.valueChanged.connect(
             lambda v: self.engine.update_settings(ref_frames=int(v)))
@@ -6656,7 +6656,8 @@ class MainWindow(QMainWindow):
             "Width of the speckle filter, in pixels. Keep it below the fringe "
             "spacing or the fringes blur away with the speckle (Oriented "
             "tolerates more, because it smooths along the fringes). 0 turns "
-            "the filter off. Starts at 11 px; lower it if dense fringes fade.")
+            "the filter off. Starts at 0 (off); try 11 px, and lower it if dense "
+            "fringes fade.")
         self.smoothing.valueChanged.connect(
             lambda v: self.engine.update_settings(smoothing=int(v)))
         add(self.smoothing_combo, "Speckle filter")

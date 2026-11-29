@@ -15,8 +15,7 @@ from espi_live import diagnostics
 from espi_live import engine as engine_module
 from espi_live import paths
 from espi_live.camera import CameraInfo
-from espi_live.engine import (LABVIEW_FLOW, Engine, default_settings, is_analog,
-                              own_settings)
+from espi_live.engine import LABVIEW_FLOW, Engine, default_settings, own_settings
 from espi_live.processing import (SMOOTHING_METHODS, ESPIProcessor,
                                   NoiseCalibration,
                                   apply_display, display_rgb_table, normalize_min_max,
@@ -440,11 +439,11 @@ class EngineDemoTests(unittest.TestCase):
         np.testing.assert_array_equal(
             raw_difference(frame, np.full((4, 6), 12, np.uint8)), np.full((4, 6), 3))
 
-    def test_default_settings_choose_fixed_gain_for_analog_cameras(self):
-        """Every camera starts with the noise pipeline; analog ones in Reference, Fixed gain.
+    def test_default_settings_start_every_camera_with_processing_off(self):
+        """Every camera, analog included, starts in Raw with each processing step off.
 
-        The LabVIEW flow is no longer the analog default: it is a toggle, and
-        LABVIEW_FLOW still turns every step of the pipeline off.
+        The LabVIEW flow is a toggle, not a default, and LABVIEW_FLOW still
+        turns every step of the pipeline off.
 
         Args: None.
         Returns: None.
@@ -452,27 +451,19 @@ class EngineDemoTests(unittest.TestCase):
         analog = CameraInfo("video 1", "Hauppauge USB-Live2", kind="capture",
                             vid=0x2040, pid=0xC200)
         webcam = CameraInfo("video 2", "Some webcam", kind="capture", vid=1, pid=2)
-        self.assertTrue(is_analog(analog))
-        self.assertFalse(is_analog(webcam))
-        self.assertFalse(is_analog(CameraInfo("123")))
-        self.assertFalse(is_analog(None))
-        started = default_settings(analog)
-        self.assertEqual(started, own_settings(analog))
-        self.assertEqual(started.mode, "Reference")
-        self.assertFalse(started.scale_range)
-        self.assertEqual(started.difference_gain, 42.0)
-        for source in (analog, webcam, None):
-            s = default_settings(source)
-            self.assertEqual((s.average, s.average_frames_first, s.ref_frames,
-                              s.smoothing, s.smoothing_method, s.auto_reference),
-                             (4, True, 16, 11, "Oriented", True), source)
+        for source in (analog, webcam, CameraInfo("123"), None):
+            started = default_settings(source)
+            self.assertEqual(started, own_settings(source), source)
+            self.assertEqual(started, engine_module.Settings(), source)
+            self.assertEqual((started.mode, started.average, started.average_frames_first,
+                              started.ref_frames, started.smoothing,
+                              started.smoothing_method, started.auto_reference,
+                              started.scale_range, started.min_range),
+                             ("Raw", 1, True, 1, 0, "Oriented", True, False, 0), source)
         for key, value in {"average": 1, "average_frames_first": False, "ref_frames": 1,
                            "smoothing": 0}.items():
             self.assertEqual(LABVIEW_FLOW[key], value, key)
-        self.assertTrue(default_settings(webcam).scale_range)
-        self.assertTrue(default_settings(None).scale_range)
         self.assertFalse(Engine(self.log, info=analog).settings().scale_range)
-        self.assertEqual(default_settings(webcam).mode, "Raw")
 
     def test_auto_reference_captures_one_when_reference_has_none(self):
         """Reference view with auto_reference captures its own baseline.

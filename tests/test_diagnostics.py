@@ -81,8 +81,11 @@ class SummaryTests(unittest.TestCase):
         self.assertNotIn("phase=", busy)
         self.assertIn("ref_frames=1 ", plain)
         default = diagnostics.settings_summary(Settings())
-        self.assertIn("average=4 camera-frames-first", default)
-        self.assertIn("ref_frames=16 smoothing=Oriented 11", default)
+        self.assertIn("average=1 camera-frames-first ref_frames=1 smoothing=off "
+                      "scaling=gain x42", default)
+        piped = diagnostics.settings_summary(Settings(average=4, ref_frames=16, smoothing=11))
+        self.assertIn("average=4 camera-frames-first", piped)
+        self.assertIn("ref_frames=16 smoothing=Oriented 11", piped)
         phase = diagnostics.settings_summary(Settings(mode="Phase"))
         self.assertIn("phase=5-step filter=9px settle=2 exposure", phase)
 
