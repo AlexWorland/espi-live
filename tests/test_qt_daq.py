@@ -12,6 +12,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import json
+import threading
 import time
 import unittest
 from unittest import mock
@@ -19,7 +20,7 @@ from unittest import mock
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 
-from espi_live import daq, qt_app
+from espi_live import control, daq, qt_app
 from espi_live.camera import CameraInfo
 from espi_live.channels import Channel
 from espi_live.engine import Engine
@@ -50,6 +51,32 @@ def backend_for(device):
     Returns: SimulatedBackend for the simulated device, else RealLikeBackend.
     """
     return daq.SimulatedBackend() if device == daq.SIMULATED else RealLikeBackend()
+
+
+class OneOutputBackend(RealLikeBackend):
+    """A real-like USB-6251 that offers only AO 0, so the piezo's AO 1 is missing."""
+
+    def open(self, device):
+        """Pretend to connect to Dev1 with a single analog output.
+
+        Args: device is ignored.
+        Returns: DeviceOutputs for Dev1 with only ao0.
+        """
+        self.outputs = daq.DeviceOutputs(REAL, analog=("ao0",))
+        return self.outputs
+
+
+class UnpluggedBackend(RealLikeBackend):
+    """A real-like USB-6251 whose cable was pulled: setting 0 V fails."""
+
+    def zero(self):
+        """Fail as a device that has gone away does.
+
+        Args: None.
+        Returns: None. Raises RuntimeError.
+        """
+        raise RuntimeError("the USB cable was unplugged")
+
 
 
 class DaqWindowTestCase(WindowTestCase):
@@ -1434,6 +1461,31 @@ class SecondDriverDialogTests(DaqWindowTestCase):
         self.assertEqual(dialog.piezo_camera_box.currentData(), "")
         self.assertEqual(dialog.settings().piezo_camera, "")
 
+    def test_a_chosen_camera_that_leaves_falls_back_to_the_display(self):
+        """A driver's camera that leaves the camera list goes back to following the display.
+
+        Args: None.
+        Returns: None.
+        """
+        engine = Engine(self.log)
+        engine.use_demo("DEMO2")
+        second = Channel(self.log, CameraInfo("DEMO2", "Synthetic camera"),
+                         demo=True, engine=engine)
+        self.window.channels.append(second)
+        self.window._rebuild_cameras()
+        self.addCleanup(self.cleanup_second, second)
+        dialog = self.open_dialog()
+        dialog._set_combo(dialog.piezo_camera_box, second.profile_key)
+        self.assertEqual(dialog.settings().piezo_camera, second.profile_key)
+        self.window.channels.remove(second)  # as when dummy mode switches to live
+        self.window._rebuild_cameras()
+        dialog.refresh()
+        for box in (dialog.piezo_camera_box, dialog.piezo2_camera_box):
+            keys = [box.itemData(index) for index in range(box.count())]
+            self.assertNotIn(second.profile_key, keys)
+        self.assertEqual(dialog.piezo_camera_box.currentIndex(), 0)
+        self.assertEqual(dialog.settings().piezo_camera, "")
+
     def test_the_quarter_wave_setter_records_driver_1(self):
         """The quarter_wave_v property reads and writes Thor 1's value.
 
@@ -1578,6 +1630,610 @@ class TwoDriverWindowTests(PhaseWindowTests):
         w.show_channel(second)
         self.assertIs(second.engine.phase_stepper, stepper)
         self.assertIsNone(self.engine.phase_stepper)
+
+
+class ControlDaqTests(DaqWindowTestCase):
+    """GET /daq, GET /status and POST /daq on the window, sent as the control server sends them."""
+
+    def setUp(self):
+        """Build the window, then its control backend and service.
+
+        Args: None.
+        Returns: None.
+        """
+        super().setUp()
+        self.caller = qt_app.MainThreadCaller(self.window)
+        self.backend = qt_app.ControlBackend(self.window, self.caller)
+        self.service = control.ControlService(self.backend)
+
+    def on_server(self, call):
+        """Run a call on another thread, as the control server runs its requests.
+
+        The GUI thread keeps running events meanwhile, so the backend's calls
+        onto it are answered; the jobs it queued without waiting run before
+        this returns.
+
+        Args: call is a zero-argument callable.
+        Returns: What call returned. Fails the test when it never returns,
+            and re-raises what it raised.
+        """
+        answers, errors = [], []
+
+        def run():
+            """Make the call on the server's thread.
+
+            Args: None.
+            Returns: None.
+            """
+            try:
+                answers.append(call())
+            except Exception as exc:  # re-raised on the test's thread
+                errors.append(exc)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        deadline = time.monotonic() + 30.0
+        while thread.is_alive() and time.monotonic() < deadline:
+            APP.processEvents()
+            time.sleep(0.005)
+        thread.join(1.0)
+        APP.processEvents()
+        if errors:
+            raise errors[0]
+        self.assertEqual(len(answers), 1, "the control request was never answered")
+        return answers[0]
+
+    def serve(self, method, path, body=None):
+        """Handle one request through the control service, on the server's thread.
+
+        Args: method is "GET" or "POST"; path is the address; body is the
+            decoded JSON body (None for GET).
+        Returns: (HTTP status, payload).
+        """
+        return self.on_server(lambda: self.service.handle(method, path, {}, body))
+
+    def get(self, path):
+        """GET one address that must answer.
+
+        Args: path is "/daq" or "/status".
+        Returns: The payload.
+        """
+        status, payload = self.serve("GET", path)
+        self.assertEqual(status, 200, payload)
+        return payload
+
+    def result(self, action, **fields):
+        """POST one DAQ action that must succeed.
+
+        Args: action is a control.DAQ_ACTIONS key; fields are its arguments.
+        Returns: The action's result dict.
+        """
+        status, payload = self.serve("POST", "/daq", {"action": action, **fields})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["action"], action)
+        return payload["result"]
+
+    def refused(self, status, action, **fields):
+        """POST one DAQ action the backend must refuse.
+
+        Args: status is the HTTP status expected; action and fields are the
+            request.
+        Returns: The error text.
+        """
+        code, payload = self.serve("POST", "/daq", {"action": action, **fields})
+        self.assertEqual(code, status, payload)
+        return payload["error"]
+
+    def pump(self, predicate, timeout=5.0):
+        """Run the window's DAQ events until a condition holds.
+
+        Args: predicate is a zero-argument callable; timeout is in seconds.
+        Returns: None. Fails the test when the condition never holds.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            APP.processEvents()
+            self.window.poll_daq()
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail("the window never reached the expected state")
+
+    def save(self, **fields):
+        """Store DAQ settings as the DAQ window's Apply would have saved them.
+
+        Args: fields are DaqSettings values.
+        Returns: The DaqSettings stored.
+        """
+        settings = daq.DaqSettings(**fields)
+        FakeSettings.store[qt_app.DAQ_SETTINGS_KEY] = json.dumps(settings.to_dict())
+        return settings
+
+    def add_second_camera(self):
+        """Give the window a second synthetic camera.
+
+        Args: None.
+        Returns: The new Channel (with an idle demo engine).
+        """
+        engine = Engine(self.log)
+        engine.use_demo("DEMO2")
+        channel = Channel(self.log, CameraInfo("DEMO2", "Synthetic camera"),
+                          demo=True, engine=engine)
+        self.window.channels.append(channel)
+        self.window._rebuild_cameras()
+        self.addCleanup(self.cleanup_second, channel)
+        return channel
+
+    def cleanup_second(self, channel):
+        """Close the window first, then stop a second camera's engine.
+
+        Args: channel is the second Channel.
+        Returns: None.
+        """
+        if not self.window.closing:
+            self.window.close()
+            self.window.deleteLater()
+        channel.stop()
+        channel.wait(5.0)
+
+    def test_status_reports_the_daq_through_the_app_backend(self):
+        """GET /status over the window's ControlBackend answers with its "daq" entry.
+
+        The app used to answer 500 here (AttributeError: no daq_summary),
+        because the backend's NI DAQ methods sat inside StreamWindow.
+
+        Args: None.
+        Returns: None.
+        """
+        status, payload = self.serve("GET", "/status")
+        self.assertEqual(status, 200, payload)
+        self.assertNotIn("AttributeError", payload.get("error", ""))
+        self.assertEqual(payload["daq"],
+                         {"connected": False, "device": None, "active": False,
+                          "summary": "Not connected", "checklist_done": False})
+        self.assertEqual(payload["current"], 0)
+
+    def test_an_unconnected_daq_is_described_from_the_saved_settings(self):
+        """Before any device, GET /daq shows the saved settings, their wiring and no checklist.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertIsNone(self.window.daq)
+        state = self.get("/daq")
+        self.assertIsNotNone(self.window.daq)  # the first request makes the controller
+        self.assertTrue(state["ok"])
+        self.assertFalse(state["connected"])
+        self.assertIsNone(state["device"])
+        self.assertFalse(state["active"])
+        self.assertEqual(state["summary"], "Not connected")
+        self.assertIsNone(state["settings"])
+        self.assertEqual(state["saved"], daq.DaqSettings().to_dict())
+        self.assertFalse(state["checklist_done"])
+        self.assertFalse(state["checklist_pending"])
+        self.assertEqual(state["problems"], [])
+        self.assertIn("ao1", [cable["terminal"] for cable in state["wiring"]])
+        self.assertEqual(set(state["wiring"][0]),
+                         {"terminal", "label", "role", "target", "note", "bnc"})
+        self.assertEqual(state["tuning"], {"on": False, "note": ""})
+        self.assertEqual(self.get("/status")["daq"],
+                         {"connected": False, "device": None, "active": False,
+                          "summary": "Not connected", "checklist_done": False})
+
+    def test_a_closing_app_refuses_daq_requests(self):
+        """While the app closes, every DAQ request answers 503.
+
+        Args: None.
+        Returns: None.
+        """
+        with mock.patch.object(self.window, "closing", True):
+            status, payload = self.serve("GET", "/daq")
+            self.assertEqual(status, 503)
+            self.assertIn("closing", payload["error"])
+            self.assertIn("closing", self.refused(503, "scan"))
+        self.assertIsNone(self.window.daq)
+
+    def test_scan_lists_the_devices_then_the_simulated_one(self):
+        """Scan replies with each device and the simulated one, and logs why none were found.
+
+        Args: None.
+        Returns: None.
+        """
+        reply = self.result("scan")
+        self.assertEqual([device["name"] for device in reply["devices"]],
+                         ["Dev1", daq.SIMULATED])
+        self.assertEqual(reply["devices"][0],
+                         {"name": "Dev1", "model": "USB-6251", "serial": "1A2B3C4D",
+                          "label": REAL.label, "simulated": False,
+                          "ni_simulated": REAL.ni_simulated})
+        self.assertTrue(reply["devices"][1]["simulated"])
+        self.assertIsNone(reply["reason"])
+        self.assertTrue(self.log.has("Control: NI DAQ scan: Dev1"))
+        self.devices = ([], "NI-DAQmx is not installed.")
+        reply = self.result("scan")
+        self.assertEqual([device["name"] for device in reply["devices"]], [daq.SIMULATED])
+        self.assertEqual(reply["reason"], "NI-DAQmx is not installed.")
+        self.assertTrue(self.log.has("Control: NI DAQ scan: none; NI-DAQmx is not installed."))
+
+    def test_connect_reports_the_device_and_the_status_follows(self):
+        """Connect names the device and its outputs; GET /daq and GET /status show it.
+
+        Args: None.
+        Returns: None.
+        """
+        reply = self.result("connect", device="Dev1")
+        self.assertEqual(reply["device"]["name"], "Dev1")
+        self.assertEqual(reply["analog"], ["ao0", "ao1"])
+        self.assertEqual(reply["counters"], ["ctr0", "ctr1"])
+        self.assertTrue(self.log.has(f"Control: NI DAQ connected to {REAL.label}; "
+                                     "every output is at 0 V."))
+        self.assertEqual(self.window.daq_drive, daq.Drive())  # the window saw the event
+        state = self.get("/daq")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["device"]["serial"], "1A2B3C4D")
+        self.assertEqual(state["summary"], "Connected, all outputs at 0 V")
+        self.assertEqual(self.get("/status")["daq"]["device"], REAL.label)
+
+    def test_actions_that_need_a_device_are_refused_before_connecting(self):
+        """Apply, zero, self-test, step, attach, checklist and approve need a device.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertIn("connect to a NI device first",
+                      self.refused(409, "apply", settings={"piezo_on": True}))
+        self.assertIn("no NI device is connected", self.refused(409, "zero"))
+        self.assertIn("no NI device is connected", self.refused(409, "self_test"))
+        self.assertIn("connect to a NI device first", self.refused(409, "step", volts=0.2))
+        self.assertIn("connect to a NI device first", self.refused(409, "attach"))
+        self.assertIn("connect to a NI device first", self.refused(409, "checklist"))
+        self.assertIn('approve needs "confirm": true',
+                      self.refused(400, "approve", confirm=False))
+        self.assertIn("connect to a NI device first",
+                      self.refused(409, "approve", confirm=True))
+        self.assertIsNone(self.window.control_checklist)
+
+    def test_apply_checks_saves_and_logs_what_changed(self):
+        """Apply refuses bad settings and an unticked checklist, then saves and reports.
+
+        Args: None.
+        Returns: None.
+        """
+        self.result("connect", device="Dev1")
+        self.assertIn("the DAQ refused the settings",
+                      self.refused(400, "apply", settings={"piezo_limit_v": 20.0}))
+        error = self.refused(409, "apply", settings={"piezo_on": True})
+        self.assertIn(daq.CHECKLIST_REQUIRED, error)
+        self.assertIn('Run the "checklist" action', error)
+        self.assertNotIn(qt_app.DAQ_SETTINGS_KEY, FakeSettings.store)  # nothing saved yet
+        reply = self.result("apply", settings={"generator_frequency_hz": 2000.0})
+        self.assertFalse(reply["active"])
+        self.assertEqual(reply["settings"]["device"], "Dev1")
+        self.assertEqual(reply["settings"]["generator_frequency_hz"], 2000.0)
+        self.assertTrue(reply["summary"])
+        self.assertEqual(set(reply["drive"]), set(daq.asdict(daq.Drive())))
+        self.assertIn("frequency_hz", reply)
+        self.assertIn("piezo_frequency_hz", reply)
+        saved = json.loads(FakeSettings.store[qt_app.DAQ_SETTINGS_KEY])
+        self.assertEqual(saved["generator_frequency_hz"], 2000.0)
+        self.assertTrue(self.log.has(
+            "Control: NI DAQ apply: generator_frequency_hz: 1000.0 → 2000.0 (1 changed). "
+            "Now: "))
+        self.assertEqual(self.get("/daq")["settings"], reply["settings"])
+        self.result("apply", settings={})
+        self.assertTrue(self.log.has("Control: NI DAQ apply: no settings changed."))
+
+    def test_a_device_without_the_output_rejects_the_apply(self):
+        """Settings the connected device cannot carry come back as the DAQ's rejection.
+
+        Args: None.
+        Returns: None.
+        """
+        self.window._ensure_daq().backend_factory = lambda device: OneOutputBackend()
+        self.assertEqual(self.result("connect", device="Dev1")["analog"], ["ao0"])
+        error = self.refused(400, "apply", settings={"generator_frequency_hz": 500.0})
+        self.assertIn("the DAQ rejected the settings", error)
+        self.assertIn("AO 1 is not one on this device", error)
+
+    def test_an_apply_from_the_server_shows_in_the_open_daq_window(self):
+        """Settings applied over the control server appear in the open DAQ window's form.
+
+        Args: None.
+        Returns: None.
+        """
+        dialog = self.open_dialog()
+        self.assertEqual(dialog.frequency.value(), 1000.0)
+        self.result("apply", settings={"generator_frequency_hz": 2500.0})
+        self.assertEqual(dialog.frequency.value(), 2500.0)
+        self.assertTrue(dialog.state_label.text().startswith("Outputs: "))
+        self.assertEqual(dialog.settings().to_dict(),
+                         self.window.daq.status()["settings"].to_dict())
+
+    def test_the_server_checklist_opens_over_the_window_and_approve_applies(self):
+        """Checklist shows its items on screen; approve ticks it off, arms and applies.
+
+        Args: None.
+        Returns: None.
+        """
+        self.result("connect", device="Dev1")
+        self.assertIn("no safety checklist is waiting",
+                      self.refused(409, "approve", confirm=True))
+        reply = self.result("checklist", settings={"piezo_on": True})
+        self.assertTrue(reply["shown"])
+        self.assertTrue(reply["settings"]["piezo_on"])
+        self.assertEqual(reply["settings"]["device"], "Dev1")
+        self.assertEqual(reply["items"], daq.checklist_items(
+            daq.DaqSettings.from_dict(reply["settings"])))
+        first = self.window.control_checklist
+        self.assertTrue(first.isVisible())
+        self.assertEqual(len(first.boxes), len(reply["items"]))
+        self.assertTrue(self.log.has("the safety checklist was shown on the app's screen"))
+        state = self.get("/daq")
+        self.assertTrue(state["checklist_pending"])
+        self.assertFalse(state["checklist_done"])
+        self.result("checklist", settings={"piezo_on": True})  # a second one replaces it
+        self.assertFalse(first.isVisible())
+        shown = self.window.control_checklist
+        self.assertIsNot(shown, first)
+        self.assertTrue(shown.isVisible())
+        reply = self.result("approve", confirm=True)
+        self.assertTrue(reply["approved"])
+        self.assertTrue(reply["active"])
+        self.assertIn("holds", reply["summary"])
+        self.assertEqual(len(reply["items"]), len(shown.boxes))
+        self.assertFalse(shown.isVisible())  # closed without its own Allow
+        self.assertTrue(self.log.has("(approved from the control server)"))
+        state = self.get("/daq")
+        self.assertTrue(state["checklist_done"])
+        self.assertFalse(state["checklist_pending"])
+        self.assertTrue(state["active"])
+
+    def test_a_checklist_without_settings_is_for_the_settings_as_they_are(self):
+        """Checklist with no "settings" shows the checklist for what the next apply starts from.
+
+        It used to answer 500 (TypeError: _daq_checklist() missing 'changes').
+
+        Args: None.
+        Returns: None.
+        """
+        self.result("connect", device="Dev1")
+        self.result("apply", settings={"generator_frequency_hz": 1500.0})
+        status, payload = self.serve("POST", "/daq", {"action": "checklist"})
+        self.assertEqual(status, 200, payload)
+        reply = payload["result"]
+        self.assertTrue(reply["shown"])
+        applied = self.window.daq.status()["settings"]
+        self.assertEqual(reply["settings"], applied.to_dict())
+        self.assertEqual(reply["items"], daq.checklist_items(applied))
+        self.assertTrue(self.window.control_checklist.isVisible())
+
+    def test_ticking_the_server_checklist_on_screen_arms_and_applies(self):
+        """The checklist the server showed applies its settings once ticked off by hand.
+
+        Args: None.
+        Returns: None.
+        """
+        self.result("connect", device="Dev1")
+        self.result("checklist", settings={"piezo_on": True, "piezo_voltage_v": 0.2})
+        box = self.window.control_checklist
+        for check in box.boxes:
+            check.setChecked(True)
+        box.allow_button.click()
+        self.assertTrue(self.log.has("safety checklist ticked off for Dev1 (from the "
+                                     "control server)."))
+        self.pump(lambda: self.window.daq.status()["active"])
+        applied = self.window.daq.status()["settings"]
+        self.assertTrue(applied.piezo_on)
+        self.assertEqual(applied.piezo_voltage_v, 0.2)
+        self.assertTrue(self.window.daq.checklist_done())
+
+    def test_the_server_checklist_uses_the_open_daq_window(self):
+        """With the DAQ window open, its own checklist is shown, and approve closes it.
+
+        Args: None.
+        Returns: None.
+        """
+        dialog = self.open_dialog()
+        self.result("checklist", settings={"piezo_on": True})
+        self.assertIsNone(self.window.control_checklist)
+        self.assertTrue(dialog.checklist.isVisible())
+        self.assertTrue(dialog.piezo_on.isChecked())  # the form shows what it is for
+        self.assertTrue(self.get("/daq")["checklist_pending"])
+        shown = dialog.checklist
+        reply = self.result("approve", confirm=True)
+        self.assertTrue(reply["active"])
+        self.assertFalse(shown.isVisible())
+        self.assertIn("holds", dialog.state_label.text())
+
+    def test_zero_and_self_test_report_back(self):
+        """Zero answers once the outputs are at 0 V; the self-test passes or names the fault.
+
+        Args: None.
+        Returns: None.
+        """
+        self.result("connect", device="Dev1")
+        self.assertEqual(self.result("zero"), {})
+        self.assertTrue(self.log.has("Control: NI DAQ: every output set to 0 V."))
+        reply = self.result("self_test")
+        self.assertTrue(reply["passed"])
+        self.assertEqual(len(reply["lines"]), 3)  # AO 0, AO 1, then both at 0 V
+        self.assertTrue(self.log.has("Control: NI DAQ self-test: passed."))
+        self.window.daq.backend.shift["ao1"] = 0.4  # AO 1 reads back 0.4 V high
+        reply = self.result("self_test")
+        self.assertFalse(reply["passed"])
+        self.assertTrue(self.log.has("Control: NI DAQ self-test: FAILED: "))
+
+    def test_a_failing_device_answers_with_its_error(self):
+        """A DAQ failure while answering is the request's error, and the window stops the drive.
+
+        Args: None.
+        Returns: None.
+        """
+        self.window._ensure_daq().backend_factory = lambda device: UnpluggedBackend()
+        self.result("connect", device="Dev1")
+        self.window.set_daq_drive(daq.Drive("sine", 1000.0, 0.1))
+        error = self.refused(400, "zero")
+        self.assertEqual(error, "the DAQ failed: RuntimeError: the USB cable was unplugged")
+        self.assertEqual(self.window.daq_drive, daq.Drive())
+
+    def test_a_silent_daq_times_out(self):
+        """A DAQ that never answers gives up after the backend's wait with 504.
+
+        Args: None.
+        Returns: None.
+        """
+        controller = self.window._ensure_daq()
+        self.backend.DAQ_TIMEOUT_S = 0.2
+        with mock.patch.object(controller, "request") as request:
+            error = self.refused(504, "scan")
+        request.assert_called_once_with("scan")
+        self.assertEqual(error, "the DAQ did not answer within 0.2 s")
+
+    def test_events_queued_before_the_answer_still_reach_the_window(self):
+        """An event ahead of the answer is dispatched to the window, then the answer returns.
+
+        Args: None.
+        Returns: None.
+        """
+        self.window._ensure_daq().events.put(("fault", "the readback was off"))
+        self.assertEqual(self.result("connect", device="Dev1")["device"]["name"], "Dev1")
+        self.assertTrue(self.log.has("NI DAQ self-check: the readback was off. Every "
+                                     "output was set to 0 V."))
+
+    def test_the_window_leaves_the_events_to_a_waiting_request(self):
+        """While a control request holds the DAQ events, the window only beats.
+
+        Args: None.
+        Returns: None.
+        """
+        controller = self.window._ensure_daq()
+        controller.events.put(("zeroed", None))
+        with mock.patch.object(controller, "heartbeat") as heartbeat:
+            with self.window.daq_events_lock:
+                self.window.poll_daq()
+        heartbeat.assert_called_once_with()
+        self.assertEqual(controller.events.get_nowait(), ("zeroed", None))
+
+    def test_step_holds_the_piezo_and_hands_on_the_drive(self):
+        """Step holds the piezo; the window's drive follows and later events are dispatched.
+
+        Args: None.
+        Returns: None.
+        """
+        self.result("connect", device=daq.SIMULATED)
+        self.window.daq.events.put(("fault", "a late self-check"))  # waiting while it steps
+        reply = self.result("step", volts=0.3)
+        self.assertEqual(reply["volts"], 0.3)
+        self.assertIn("holds 0.3 V", reply["summary"])
+        self.assertTrue(self.log.has("NI DAQ self-check: a late self-check."))
+        self.assertEqual(self.window.daq_drive.piezo_mode, daq.HOLD)
+        self.assertAlmostEqual(self.window.daq_drive.piezo_v, 0.3)
+        self.assertTrue(self.log.has("Control: NI DAQ: piezo held at 0.3 V."))
+        self.assertIsNone(self.window.daq_dialog)
+
+    def test_step_updates_the_open_daq_window(self):
+        """A step from the server shows its level and the piezo on in the DAQ window.
+
+        Args: None.
+        Returns: None.
+        """
+        dialog = self.open_dialog()
+        self.result("connect", device=daq.SIMULATED)
+        self.assertTrue(dialog.outputs.device.simulated)  # the open window followed
+        self.result("step", volts=0.35)
+        self.assertEqual(dialog.piezo_voltage.value(), 0.35)
+        self.assertTrue(dialog.piezo_on.isChecked())
+        self.assertEqual(dialog.piezo_mode.currentData(), daq.HOLD)
+
+    def test_step_and_attach_need_an_assigned_and_allowed_piezo(self):
+        """Without the checklist, or with the piezo unassigned, step and attach are refused.
+
+        Args: None.
+        Returns: None.
+        """
+        self.result("connect", device="Dev1")
+        self.assertIn(daq.CHECKLIST_REQUIRED, self.refused(400, "step", volts=0.2))
+        self.assertIn(daq.CHECKLIST_REQUIRED, self.refused(409, "attach"))
+        self.save(piezo_output=daq.OFF)
+        self.assertIn("assign the piezo driver to an analog output first",
+                      self.refused(400, "step", volts=0.2))
+        self.assertIn("assign the piezo driver to an analog output first",
+                      self.refused(400, "attach"))
+        self.assertIsNone(self.window.phase_stepper)
+
+    def test_attach_gives_the_phase_view_the_piezo_and_detach_takes_it(self):
+        """Attach gives the displayed camera's Phase view a stepper; detach removes it.
+
+        Args: None.
+        Returns: None.
+        """
+        self.result("connect", device=daq.SIMULATED)
+        reply = self.result("attach")
+        self.assertEqual(reply, {"camera": self.window.current.label, "mode": "Phase"})
+        stepper = self.window.phase_stepper
+        self.assertIsNotNone(stepper)
+        self.assertTrue(stepper.simulated)
+        self.assertIs(self.engine.phase_stepper, stepper)
+        self.assertTrue(self.log.has(f"Control: NI DAQ: the piezo now drives camera "
+                                     f"{self.window.current.label}'s Phase view."))
+        self.assertEqual(self.result("detach"), {"detached": True})
+        self.assertIsNone(self.window.phase_stepper)
+        self.assertIsNone(self.engine.phase_stepper)
+        self.assertEqual(self.result("detach"), {"detached": False})
+        self.assertTrue(self.log.has("Control: NI DAQ: the piezo no longer drives the "
+                                     "Phase view."))
+
+    def test_attach_to_another_camera_displays_it_first(self):
+        """Attaching to a camera that is not displayed displays it, as a person would.
+
+        POST /daq's "camera" reaches the backend only as camera_index; passing
+        it on as well used to answer 500 (TypeError: unexpected 'camera').
+
+        Args: None.
+        Returns: None.
+        """
+        second = self.add_second_camera()
+        self.result("connect", device=daq.SIMULATED)
+        reply = self.result("attach", camera=1)
+        self.assertEqual(reply["camera"], second.label)
+        self.assertIs(self.window.current, second)
+        self.assertIs(second.engine.phase_stepper, self.window.phase_stepper)
+
+    def test_tune_needs_a_triangle_and_new_settings_stop_it(self):
+        """Tune says why it cannot start, runs on an applied triangle, and an apply stops it.
+
+        Args: None.
+        Returns: None.
+        """
+        self.window.status_timer.stop()  # the tuner itself stays idle: no frame-rate work
+        reply = self.result("tune", on=True)
+        self.assertFalse(reply["tuning"])
+        self.assertIn("Auto-tune needs a piezo triangle", reply["note"])
+        self.assertTrue(self.log.has("Control: NI DAQ auto-tune did not start. Auto-tune "
+                                     "needs a piezo triangle"))
+        self.assertFalse(self.log.has("Control: NI DAQ auto-tune started."))
+        self.result("connect", device=daq.SIMULATED)
+        self.result("apply", settings={
+            "piezo_on": True, "piezo_mode": daq.TRIANGLE, "piezo_bottom_v": 0.5,
+            "piezo_top_v": 9.5, "piezo_limit_v": 10.0, "generator_on": False})
+        reply = self.result("tune", on=True)
+        self.assertTrue(reply["tuning"])
+        self.assertIsNotNone(self.window.piezo_tuner)
+        self.assertEqual(reply["note"], self.window.piezo_tuner.describe())
+        self.assertTrue(self.log.has("Control: NI DAQ auto-tune started."))
+        self.assertTrue(self.get("/daq")["tuning"]["on"])
+        self.result("apply", settings={"piezo_frequency_hz": 0.5})
+        self.assertIsNone(self.window.piezo_tuner)
+        self.assertTrue(self.log.has("Auto-tune (experimental): stopped, new settings "
+                                     "were applied."))
+        self.assertEqual(self.get("/daq")["tuning"],
+                         {"on": False, "note": "Auto-tune stopped: new settings were applied."})
+        self.result("tune", on=True)
+        reply = self.result("tune", on=False)
+        self.assertFalse(reply["tuning"])
+        self.assertIsNone(self.window.piezo_tuner)
+        self.assertTrue(self.log.has("Control: NI DAQ auto-tune stopped."))
+
 
 if __name__ == "__main__":
     unittest.main()

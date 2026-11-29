@@ -5020,85 +5020,6 @@ class ControlBackend:
         Returns: A list of lines (oldest first), possibly empty.
         """
         return control.tail(getattr(self.window.log, "path", None), lines)
-class StreamWindow(QWidget):
-    """A second window showing one camera's live stream, beside the main one.
-
-    It draws the channel's newest processed frame on its own timer; the main
-    window's controls and status bar stay untouched. Closing it only closes
-    the window.
-    """
-
-    POLL_MS = 33  # about one frame at 30 fps
-
-    def __init__(self, main):
-        """Build the window and start polling.
-
-        Args: main is the MainWindow that opened it (for the log, the GL or
-            CPU view choice and to be told when this window closes).
-        Returns: None.
-        """
-        super().__init__(None)  # its own top-level window, not a dialog
-        self.main = main
-        self.channel = None
-        self.sequence = None
-        self.setWindowTitle("Second stream")
-        self.resize(ui_scale.px(480), ui_scale.px(360))
-        self.caption = QLabel()
-        self.caption.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.caption.setStyleSheet("color:white;background:rgba(0,0,0,55%);"
-                                   f"padding:2px 8px;border-radius:3px;"
-                                   f"font-size:{ui_scale.px(11)}px;")
-        self.caption.setVisible(False)
-        self.view = GLImageView() if main.using_gl else CpuImageView()
-        layout = QGridLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self.view, 0, 0)
-        layout.addWidget(self.caption, 0, 0, Qt.AlignTop | Qt.AlignLeft)
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.poll)
-        self.timer.start(self.POLL_MS)
-
-    def set_channel(self, channel):
-        """Show another camera's stream.
-
-        Args: channel is a Channel with a running engine, or None to show
-            nothing.
-        Returns: None.
-        """
-        if channel is self.channel:
-            return
-        self.channel = channel
-        self.sequence = None
-        self.view.clear()
-        label = f"{channel.label} (second stream)" if channel is not None \
-            else "Second stream"
-        self.setWindowTitle(label)
-        self.caption.setText(channel.label if channel is not None else "")
-        self.caption.setVisible(channel is not None)
-
-    def poll(self):
-        """Draw the channel's newest frame.
-
-        Args: None.
-        Returns: None.
-        """
-        packet = self.channel.engine.latest_packet() \
-            if self.channel is not None and self.channel.engine is not None else None
-        if packet is None or packet.sequence == self.sequence:
-            return
-        self.sequence = packet.sequence
-        table = display_rgb_table(packet.gamma)
-        self.view.show_packet(packet, table, round(packet.gamma, 4))
-
-    def closeEvent(self, event):
-        """Tell the main window this window is gone.
-
-        Args: event is the Qt close event.
-        Returns: None.
-        """
-        self.main.stream_window = None
-        super().closeEvent(event)
 
     # ----- NI DAQ ------------------------------------------------------------
 
@@ -5492,7 +5413,7 @@ class StreamWindow(QWidget):
                               "Phase view.")
         return {"detached": had}
 
-    def _daq_checklist(self, changes):
+    def _daq_checklist(self, changes=None):
         """Show the safety checklist on the app's screen for these settings.
 
         Args: changes is a dict of DaqSettings fields laid over the settings
@@ -5558,10 +5479,92 @@ class StreamWindow(QWidget):
         self.caller.call(lambda: self.window.set_auto_tune(on))
         tuning, note = self.caller.call(
             lambda: (self.window.piezo_tuner is not None, self.window.tune_text()))
-        self.window.log.write("Control: NI DAQ auto-tune "
-                              + ("started." if on else "stopped.")
+        state = "started." if tuning else "did not start." if on else "stopped."
+        self.window.log.write("Control: NI DAQ auto-tune " + state
                               + (f" {note}" if note else ""))
         return {"tuning": tuning, "note": note}
+
+
+class StreamWindow(QWidget):
+    """A second window showing one camera's live stream, beside the main one.
+
+    It draws the channel's newest processed frame on its own timer; the main
+    window's controls and status bar stay untouched. Closing it only closes
+    the window.
+    """
+
+    POLL_MS = 33  # about one frame at 30 fps
+
+    def __init__(self, main):
+        """Build the window and start polling.
+
+        Args: main is the MainWindow that opened it (for the log, the GL or
+            CPU view choice and to be told when this window closes).
+        Returns: None.
+        """
+        super().__init__(None)  # its own top-level window, not a dialog
+        self.main = main
+        self.channel = None
+        self.sequence = None
+        self.setWindowTitle("Second stream")
+        self.resize(ui_scale.px(480), ui_scale.px(360))
+        self.caption = QLabel()
+        self.caption.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.caption.setStyleSheet("color:white;background:rgba(0,0,0,55%);"
+                                   f"padding:2px 8px;border-radius:3px;"
+                                   f"font-size:{ui_scale.px(11)}px;")
+        self.caption.setVisible(False)
+        self.view = GLImageView() if main.using_gl else CpuImageView()
+        layout = QGridLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.view, 0, 0)
+        layout.addWidget(self.caption, 0, 0, Qt.AlignTop | Qt.AlignLeft)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(self.POLL_MS)
+
+    def set_channel(self, channel):
+        """Show another camera's stream.
+
+        Args: channel is a Channel with a running engine, or None to show
+            nothing.
+        Returns: None.
+        """
+        if channel is self.channel:
+            return
+        self.channel = channel
+        self.sequence = None
+        self.view.clear()
+        label = f"{channel.label} (second stream)" if channel is not None \
+            else "Second stream"
+        self.setWindowTitle(label)
+        self.caption.setText(channel.label if channel is not None else "")
+        self.caption.setVisible(channel is not None)
+
+    def poll(self):
+        """Draw the channel's newest frame.
+
+        Args: None.
+        Returns: None.
+        """
+        packet = self.channel.engine.latest_packet() \
+            if self.channel is not None and self.channel.engine is not None else None
+        if packet is None or packet.sequence == self.sequence:
+            return
+        self.sequence = packet.sequence
+        table = display_rgb_table(packet.gamma)
+        self.view.show_packet(packet, table, round(packet.gamma, 4))
+
+    def closeEvent(self, event):
+        """Tell the main window this window is gone.
+
+        Args: event is the Qt close event.
+        Returns: None.
+        """
+        self.main.stream_window = None
+        super().closeEvent(event)
+
 
 
 class MainWindow(QMainWindow):
