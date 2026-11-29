@@ -1860,6 +1860,109 @@ class SliderSpin(QWidget):
         self.valueChanged.emit(value)
 
 
+# A camera entry's sliders: (Settings field, limit node, label, step, decimals, unit).
+CAMERA_ENTRY_FIELDS = (
+    ("exposure_us", "ExposureTime", "Exposure", 1, 0, " µs"),
+    ("gain_db", "Gain", "Gain", 0.1, 1, " dB"),
+    ("fps", "AcquisitionFrameRate", "Requested FPS", 0.1, 1, " fps"),
+)
+
+
+class CameraEntry(QWidget):
+    """One camera's own exposure, gain and frame-rate sliders in the Camera section.
+
+    The main sliders above it edit the displayed camera; with several
+    cameras connected, every other camera gets one of these entries, so
+    each camera's settings can be changed without switching the display.
+    Changes go to the camera's running engine, or are kept on its Channel
+    (and used when it starts) while it is not processing.
+    """
+
+    def __init__(self, window, channel):
+        """Build the heading, state line, sliders and Display button.
+
+        Args: window is the MainWindow; channel is the Channel this entry edits.
+        Returns: None.
+        """
+        super().__init__()
+        self.window = window
+        self.channel = channel
+        self.sliders = {}
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, ui_scale.px(6), 0, 0)
+        grid.setHorizontalSpacing(ui_scale.px(8))
+        grid.setVerticalSpacing(ui_scale.px(4))
+        grid.setColumnStretch(1, 1)
+        title = QLabel(f"Settings of {channel.label}")
+        title.setWordWrap(True)
+        title.setStyleSheet("font-weight:bold;")
+        set_tooltip(title, PROFILE_TIP)
+        show = QPushButton("Display")
+        set_tooltip(show, f"Show {channel.label} in the image view; the main "
+                    "controls then edit it.")
+        show.clicked.connect(lambda: window.show_channel(channel))
+        grid.addWidget(title, 0, 0, 1, 2)
+        grid.addWidget(show, 0, 2)
+        self.state = QLabel()
+        self.state.setWordWrap(True)
+        self.state.setStyleSheet("color: palette(placeholder-text);")
+        grid.addWidget(self.state, 1, 0, 1, 3)
+        settings = self.settings()
+        if channel.info.kind == "capture" and not channel.demo_source:
+            fixed = QLabel("Exposure, gain and frame rate are fixed by the capture device.")
+            fixed.setWordWrap(True)
+            fixed.setStyleSheet("color: palette(placeholder-text);")
+            grid.addWidget(fixed, 2, 0, 1, 3)
+        else:
+            for row, (field, node, label, step, decimals, unit) in enumerate(
+                    CAMERA_ENTRY_FIELDS, start=2):
+                low, high = channel.limits.get(node, DEFAULT_LIMITS[node])
+                slider = SliderSpin(low, high, step, decimals, getattr(settings, field), unit)
+                slider.set_description(f"{label} of {channel.label}.")
+                slider.valueChanged.connect(
+                    lambda value, field=field: window.set_channel_values(
+                        channel, **{field: value}))
+                grid.addWidget(QLabel(label), row, 0)
+                grid.addWidget(slider, row, 1, 1, 2)
+                self.sliders[field] = (slider, node)
+        self.refresh()
+
+    def settings(self):
+        """Read the camera's current settings.
+
+        Args: None.
+        Returns: The running engine's Settings, or the kept ones while the
+            camera is not processing.
+        """
+        engine = self.channel.engine
+        return engine.settings() if engine is not None else self.channel.settings
+
+    def refresh(self):
+        """Show the camera's current values, limits and processing state.
+
+        A slider the user is dragging or typing into is left alone.
+
+        Args: None.
+        Returns: None.
+        """
+        settings = self.settings()
+        for field, (slider, node) in self.sliders.items():
+            if node in self.channel.limits:
+                low, high = self.channel.limits[node]
+                if (slider.spin.minimum(), slider.spin.maximum()) != (low, high):
+                    slider.set_range(low, high)
+            busy = slider.slider.isSliderDown() or slider.spin.hasFocus()
+            value = getattr(settings, field)
+            if not busy and abs(slider.value() - value) > slider.step / 2:
+                slider.set_value(value)
+        if self.channel.active:
+            text = "Processing" + (" · REC" if settings.record else "")
+        else:
+            text = "Not processing: the values are used when it starts"
+        if self.state.text() != text:
+            self.state.setText(text)
+
+
 class ShortcutFilter(QObject):
     """Route single-key shortcuts unless the user is typing in a field."""
 
@@ -5804,6 +5907,8 @@ class MainWindow(QMainWindow):
             row.rescale()
         for button in self._status_buttons():
             _arm_status_button(button, *button.arm)
+        if hasattr(self, "camera_entry_widgets"):
+            self._rebuild_camera_entries(force=True)  # their spacing is fixed in pixels
         for dock in (self.controls_dock, self.log_dock):
             dock.setFont(nudged_font(QApplication.font()))  # else its title keeps the old size
         self._align_sections()
@@ -6361,6 +6466,14 @@ class MainWindow(QMainWindow):
         self.camera_label = QLabel()
         note(self.camera_label, basic=True)
         self._add_profile_controls(add)
+        # With several cameras, one entry per other camera, each with its own
+        # exposure, gain and frame-rate sliders (CameraEntry).
+        self.camera_entries_box = QWidget()
+        self.camera_entries = QVBoxLayout(self.camera_entries_box)
+        self.camera_entries.setContentsMargins(0, 0, 0, 0)
+        self.camera_entry_widgets = []
+        self.camera_entries_box.hide()
+        add(self.camera_entries_box, basic=True)
 
         heading("iPhone", basic=True)
         self.phone_section = (self._section_toggles["iPhone"],
@@ -7703,12 +7816,55 @@ class MainWindow(QMainWindow):
         self.camera_combo.setCurrentIndex(self.channels.index(self.current))
         self.camera_combo.blockSignals(False)
         self.profile_label.setText(f"Settings of {self.current.label}")
+        self._rebuild_camera_entries()
         for channel, check in zip(self.channels, self.camera_checks):
             check.blockSignals(True)
             check.setChecked(channel.active)
             check.blockSignals(False)
             check.setEnabled(channel is not self.current
                              and not channel.shares_device(self.current))
+
+    def _rebuild_camera_entries(self, force=False):
+        """Give every connected camera but the displayed one its own settings entry.
+
+        The entries are rebuilt only when the set of cameras or the
+        displayed one changed, so a slider in use is never replaced.
+
+        Args: force rebuilds them anyway (a new interface size).
+        Returns: None.
+        """
+        others = [channel for channel in self.channels if channel is not self.current]
+        if not force and [entry.channel for entry in self.camera_entry_widgets] == others:
+            return
+        for entry in self.camera_entry_widgets:
+            self.camera_entries.removeWidget(entry)
+            entry.deleteLater()
+        self.camera_entry_widgets = [CameraEntry(self, channel) for channel in others]
+        for entry in self.camera_entry_widgets:
+            self.camera_entries.addWidget(entry)
+        self.camera_entries_box.setVisible(bool(others))
+
+    def _refresh_camera_entries(self):
+        """Show the other cameras' current values in their entries.
+
+        Args: None.
+        Returns: None.
+        """
+        for entry in self.camera_entry_widgets:
+            entry.refresh()
+
+    def set_channel_values(self, channel, **fields):
+        """Change one camera's settings from its own entry.
+
+        Args: channel is the Channel; fields are Settings fields and values.
+        Returns: None. A processing camera's engine applies them on its next
+            frame; otherwise they are kept for when it starts. Either way
+            they are saved with its profile.
+        """
+        if channel.engine is not None:
+            channel.engine.update_settings(**fields)
+        else:
+            channel.settings = replace(channel.settings, **fields)
 
     def _camera_chosen(self, index):
         """Display the camera picked in the drop-down.
@@ -9486,6 +9642,7 @@ class MainWindow(QMainWindow):
         if text:
             self.log_view.appendPlainText(text.rstrip("\n"))
         self.poll_daq()  # the drive for demo cameras and the piezo for the Phase view
+        self._refresh_camera_entries()
         self._follow_frame_rate()
         self._sync_step_monitor()
         self._show_piezo_debug()
