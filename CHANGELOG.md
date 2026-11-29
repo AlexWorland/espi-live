@@ -13,6 +13,16 @@
 - New **Reset all controls…** button in the Camera section, under **Reset camera to defaults…**: after a confirmation it puts every connected camera's controls back to these defaults (LabVIEW flow off) and clears their saved settings. Presets and a running recording are kept.
 - Exposure (8000 µs), gain (0 dB), frame rate (30 fps) and recording defaults are unchanged. The displayed frame rate is the full camera rate from the start, since no frames are averaged.
 
+## 2026-11-29 — Split view: the right-hand pane no longer waits for the left camera
+
+### Previous state
+
+- In split view the right-hand pane was redrawn only when the left (displayed) camera produced a new image. With the left camera frozen, the right pane froze too. With the left camera in Previous or Reference view and a block average filling (Average N, not rolling), the right pane updated only once every N frames (1 fps at Average 30 and 30 fps), and it stopped if the left camera stalled. The right camera's processing, saves and recordings were not affected, only what it showed on screen.
+
+### Current state
+
+- Each pane is drawn from its own camera's images: the right pane runs at its camera's rate whatever the left camera is doing. A camera that was frozen and then moved to the right pane keeps showing its held frame.
+
 ## 2026-11-29: Split view keeps the cameras in place; Draw region works on both panes
 
 ### Previous state
