@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import spinnaker_runtime
 from .camera_models import CameraIdentity
 
 PySpin = None  # Imported only when a real camera is requested.
@@ -95,11 +96,15 @@ class CameraInfo:
 def load_pyspin():
     """Import PySpin on first use.
 
+    On macOS the Spinnaker libraries are loaded first (spinnaker_runtime).
+
     Args: None.
-    Returns: The PySpin module. Raises ImportError if it is not installed.
+    Returns: The PySpin module. Raises ImportError if it is not installed
+        or (macOS) its Spinnaker libraries cannot be loaded.
     """
     global PySpin
     if PySpin is None:
+        spinnaker_runtime.prepare()
         PySpin = importlib.import_module("PySpin")
     return PySpin
 

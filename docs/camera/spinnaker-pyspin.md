@@ -62,6 +62,15 @@ Cache nodes outside the frame loop; repeated node-map lookups add unnecessary
 per-frame work. Treat unavailable/read-only nodes as a capability difference,
 not an exceptional condition, unless the requested feature is mandatory.
 
+## macOS (source checkout)
+
+FLIR's macOS PySpin wheels ship inside `Spinnaker-4.4.0.246.dmg` (its `.pkg` has `pyspin-38/39/310/312` sub-packages; the app uses `cp312-macosx_14_0_arm64`). There is no macOS wheel on PyPI or as a separate download. `_PySpin.cpython-312-darwin.so` links `/usr/local/lib/libSpinnaker.4.dylib`, `libSpinUpdate.4.dylib` and `libSpinVideo.4.dylib` by absolute path; those link the GenApi `*_clang140_v3_0` libraries by `@rpath`, Homebrew `libomp` and `libusb`, and `ffmpeg@6` (`libSpinVideo`).
+
+- The private SDK repo carries an unchanged copy in `spinnaker-4.4/macos-arm64/` (`lib/`, `gentl/`, the wheel). `spinnaker_runtime.prepare()`, called by `camera.load_pyspin()`, `ctypes`-loads `lib/` with `RTLD_GLOBAL` in dependency order; dyld then reuses those images for the wheel's `/usr/local/lib/...` and `@rpath/...` references. No `DYLD_LIBRARY_PATH`, install or re-signing is needed.
+- `System.GetInstance()` fails with error -1012 ("Could not load producer") unless `SPINNAKER_GENTL64_CTI` names `Spinnaker_GenTL.cti`. FLIR's installer sets it only in `~/.zprofile`; `prepare()` sets it (and `GENICAM_GENTL64_PATH`) when missing, for the copy or for a FLIR install.
+- A clone without its LFS files has pointer text instead of libraries; `prepare()` says to run `git lfs pull --include="spinnaker-4.4/macos-arm64/**"`. A missing Homebrew library is reported with the library that needed it. Either way the app runs on without FLIR cameras.
+- Spinnaker 4.4 on macOS needs macOS 14 or later. GigE cameras also need the network tuning in the dmg's README (jumbo frames, `gev_nettweak`); the lab's Blackflys are USB3.
+
 ## Local and official references
 
 - Start with the matching local vendor example in

@@ -46,11 +46,41 @@ class LoadPySpinTests(unittest.TestCase):
         """
         fake = object()
         with mock.patch.object(camera, "PySpin", None), \
+                mock.patch.object(camera.spinnaker_runtime, "prepare", return_value=""), \
                 mock.patch.object(importlib, "import_module",
                                   return_value=fake) as importer:
             self.assertIs(camera.load_pyspin(), fake)
             self.assertIs(camera.load_pyspin(), fake)
         importer.assert_called_once_with("PySpin")
+
+    def test_prepares_runtime_before_import(self):
+        """The macOS SDK copy is loaded before PySpin is imported.
+
+        Args: None.
+        Returns: None.
+        """
+        order = []
+        with mock.patch.object(camera, "PySpin", None), \
+                mock.patch.object(camera.spinnaker_runtime, "prepare",
+                                  side_effect=lambda: order.append("prepare")), \
+                mock.patch.object(importlib, "import_module",
+                                  side_effect=lambda name: order.append(name) or object()):
+            camera.load_pyspin()
+        self.assertEqual(order, ["prepare", "PySpin"])
+
+    def test_runtime_failure_is_import_error(self):
+        """A runtime that cannot load stops the import with its reason.
+
+        Args: None.
+        Returns: None.
+        """
+        with mock.patch.object(camera, "PySpin", None), \
+                mock.patch.object(camera.spinnaker_runtime, "prepare",
+                                  side_effect=ImportError("run scripts/macos/setup_espi_live.sh")), \
+                mock.patch.object(importlib, "import_module") as importer:
+            with self.assertRaisesRegex(ImportError, "setup_espi_live"):
+                camera.load_pyspin()
+        importer.assert_not_called()
 
     def test_raises_import_error_when_sdk_missing(self):
         """A missing SDK surfaces as ImportError.
@@ -59,6 +89,7 @@ class LoadPySpinTests(unittest.TestCase):
         Returns: None.
         """
         with mock.patch.object(camera, "PySpin", None), \
+                mock.patch.object(camera.spinnaker_runtime, "prepare", return_value=""), \
                 mock.patch.dict(sys.modules, {"PySpin": None}):
             with self.assertRaises(ImportError):
                 camera.load_pyspin()
@@ -236,8 +267,8 @@ class ConfigureCameraTests(FakeSpinTestCase):
         self.assertEqual(nodemap.nodes["Gain"].value, 0.0)
         self.assertIs(nodemap.nodes["AcquisitionFrameRateEnable"].value, True)
         self.assertEqual(nodemap.nodes["AcquisitionFrameRate"].value, 30.0)
-        self.assertEqual(self.cam.stream_nodemap.nodes[
-            "StreamBufferHandlingMode"].value, 1)
+        handling = self.cam.stream_nodemap.nodes["StreamBufferHandlingMode"]
+        self.assertEqual(handling.value, handling.entries["OldestFirst"].value)
         self.assertEqual(self.log.at("WARNING"), [])
 
     def test_writes_given_exposure_gain_and_frame_rate(self):

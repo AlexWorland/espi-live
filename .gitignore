@@ -1,5 +1,7 @@
-# Python environment and caches
+# Python environment and caches (.venv.old-*: a venv set aside by
+# scripts/macos/setup_espi_live.sh --recreate-venv)
 .venv/
+.venv.old-*/
 __pycache__/
 *.pyc
 

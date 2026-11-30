@@ -618,7 +618,13 @@
           SDK 4.4, asks before installing any of them, and launches the app
           when validation passes. After an install, close any installers and run
           the same file again.</p>
-        <p>On macOS or Linux, from a terminal in the project folder:</p>
+        <p>On an Apple-silicon Mac (macOS 14 or later), run this once from a
+          terminal in the project folder. It needs Homebrew and read access to
+          the private SDK repository, but no administrator password: it fetches
+          FLIR's macOS Spinnaker files, installs three Homebrew libraries and
+          makes a Python 3.12 environment with PySpin.</p>
+        <pre tabindex="0"><code>scripts/macos/setup_espi_live.sh</code></pre>
+        <p>Then, on macOS or Linux, from a terminal in the project folder:</p>
         <pre tabindex="0"><code>./run.sh</code></pre>
         <p>On Windows, from the project folder in a command prompt:</p>
         <pre tabindex="0"><code>set PYTHONPATH=src
@@ -736,7 +742,8 @@ python -m espi_live</code></pre>
                   4.4; opens a real camera.</td></tr>
               <tr><td><code>espi-live-macos-arm64.zip</code></td>
                 <td><code>ESPI Live.app</code>; <strong>demo only</strong>
-                  because there is no macOS PySpin wheel. After unzipping, run
+                  (it does not bundle PySpin; to use a camera on a Mac, run from
+                  source as in <a href="#start-camera">With a camera</a>). After unzipping, run
                   <code>xattr -cr "ESPI Live.app"</code> or right-click →
                   Open.</td></tr>
             </tbody>

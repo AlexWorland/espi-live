@@ -16,7 +16,7 @@ import warnings
 from unittest import mock
 
 import espi_live
-from espi_live import camera, capture, cli, feedback, updater
+from espi_live import camera, capture, cli, feedback, spinnaker_runtime, updater
 
 
 @contextlib.contextmanager
@@ -164,15 +164,20 @@ class ControlOptionTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--control needs --headless", err)
 
-    def test_checklist_flag_needs_control(self):
-        """--daq-checklist-done without --control is a usage error (exit 2).
+    def test_old_checklist_flag_is_accepted_and_ignored(self):
+        """--daq-checklist-done from older command lines no longer stops a run.
+
+        The DAQ safety checklist is gone, so the flag is parsed and does nothing.
 
         Args: None.
         Returns: None.
         """
-        code, _, err = run_cli(["--headless", "--daq-checklist-done"])
-        self.assertEqual(code, 2)
-        self.assertIn("--daq-checklist-done needs --headless --control", err)
+        from espi_live import headless
+        with mock.patch.object(headless, "main", return_value=0) as main:
+            code, _, err = run_cli(["--headless", "--daq-checklist-done"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        main.assert_called_once()
 
     def test_headless_control_reaches_the_run(self):
         """Both flags arrive in headless.main's namespace.
@@ -293,6 +298,38 @@ class SelfCheckTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("feedback token: present", text)
         self.assertNotIn(secret, text)
+
+    def test_reports_spinnaker_runtime_on_macos(self):
+        """On macOS the check says where the Spinnaker libraries came from.
+
+        Args: None.
+        Returns: None.
+        """
+        fake = types.SimpleNamespace(__file__="/sdk/PySpin.py")
+        with mock.patch.object(cli.importlib, "import_module"), \
+                mock.patch.object(camera, "load_pyspin", return_value=fake), \
+                mock.patch.object(spinnaker_runtime, "description",
+                                  return_value="repo copy at /x/macos-arm64"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.self_check()
+        self.assertIn("PySpin /sdk/PySpin.py; Spinnaker runtime: repo copy at /x/macos-arm64",
+                      out.getvalue())
+
+    def test_no_runtime_part_off_macos(self):
+        """Windows and Linux checks print what they printed before.
+
+        Args: None.
+        Returns: None.
+        """
+        fake = types.SimpleNamespace(__file__="/sdk/PySpin.py")
+        with mock.patch.object(cli.importlib, "import_module"), \
+                mock.patch.object(camera, "load_pyspin", return_value=fake), \
+                mock.patch.object(spinnaker_runtime, "description", return_value=""):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.self_check()
+        self.assertNotIn("Spinnaker runtime", out.getvalue())
 
     def test_reports_demo_only_when_pyspin_missing(self):
         """A missing PySpin is not a failure; the check says demo only.
