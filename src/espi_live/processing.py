@@ -286,14 +286,16 @@ class NoiseCalibration:
         self.peaks = []
         self.deep = False  # the frames are deep: a floor under one level is allowed
 
-    def add(self, image):
+    def add(self, image, mask=None):
         """Record one processed difference frame.
 
-        Args: image is a uint8 or deep difference image (before the stretch).
+        Args: image is a uint8 or deep difference image (before the stretch);
+            mask, when given (a drawn region's, same shape), selects the
+            pixels measured.
         Returns: None.
         """
         self.deep = is_deep(image)
-        self.peaks.append(stretch_levels(image, NOISE_PERCENTILE_CLIP)[1])
+        self.peaks.append(stretch_levels(image, NOISE_PERCENTILE_CLIP, mask)[1])
 
     def done(self, now):
         """Report whether the sampling time has passed.
@@ -411,7 +413,7 @@ def local_normalize(image, window, floor=0.0):
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
-def even_out_brightness(difference, frame, sigma=BEAM_SIGMA_PX):
+def even_out_brightness(difference, frame, sigma=BEAM_SIGMA_PX, mask=None):
     """Divide out the illumination profile so fringes read evenly.
 
     A difference grows with the local brightness, so a Gaussian laser spot
@@ -423,7 +425,9 @@ def even_out_brightness(difference, frame, sigma=BEAM_SIGMA_PX):
 
     Args: difference is a uint8 or deep difference image; frame is the camera
         frame it came from (same shape); sigma is the blur width in pixels
-        used to estimate the illumination.
+        used to estimate the illumination; mask, when given (a drawn
+        region's, same shape), limits the pixels the average lit brightness
+        is measured on.
     Returns: An image of the same shape and type as difference.
     """
     height, width = frame.shape
@@ -433,9 +437,10 @@ def even_out_brightness(difference, frame, sigma=BEAM_SIGMA_PX):
     small = cv2.GaussianBlur(small, (0, 0), max(0.5, sigma / shrink))
     local = cv2.resize(small, (width, height), interpolation=cv2.INTER_LINEAR)
     lit = local >= DARK_LEVEL
-    if not lit.any():
+    measured = lit if mask is None else lit & (mask > 0)
+    if not measured.any():
         return np.zeros_like(difference)
-    target = float(local[lit].mean())
+    target = float(local[measured].mean())
     gain = np.where(lit, target / np.maximum(local, DARK_LEVEL), 0.0)
     gain = np.minimum(gain, MAX_BRIGHTNESS_GAIN).astype(np.float32)
     boosted = np.clip(difference.astype(np.float32) * gain, 0, 255)
@@ -486,6 +491,32 @@ def polygon_region(shape, polygon, smoothing, method):
     mask = np.zeros((bottom - top, right - left), np.uint8)
     cv2.fillPoly(mask, [points - (left, top)], 255)
     return (left, top, right, bottom), mask
+
+
+def crop_region(image, bounds):
+    """Cut a region's bounding box out of a full frame.
+
+    Args: image is a 2-D array; bounds is a (left, top, right, bottom) box
+        with exclusive ends from polygon_region, or None for no region.
+    Returns: The crop (a view of image), or image itself when bounds is None.
+    """
+    if bounds is None:
+        return image
+    left, top, right, bottom = bounds
+    return image[top:bottom, left:right]
+
+
+def keep_region(image, bounds, mask):
+    """Black out everything outside a region, keeping the frame's size.
+
+    Args: image is a full-size 2-D uint8 or deep array; bounds and mask are
+        polygon_region's box and cropped mask, or None for no region.
+    Returns: image itself when bounds is None, else a new array of the same
+        shape and dtype that is zero outside the polygon.
+    """
+    if bounds is None:
+        return image
+    return embed_region(crop_region(image, bounds), bounds, image.shape, mask)
 
 
 def embed_region(image, bounds, shape, mask=None):
