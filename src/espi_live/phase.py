@@ -17,10 +17,12 @@ The phase difference is filtered as sine and cosine (here the real and
 imaginary parts of z * conj(z_ref)), so the filter never smears across the
 jump from pi to -pi, and pixels with strong speckle modulation count most.
 
-This module is GUI-free and camera-free. PiezoStepper moves the piezo through
-a daq.DaqController (whose worker thread owns the device); the engine's
-worker thread calls it, waits for each move, then discards the frames
-exposed while the piezo moved.
+This module is GUI-free and camera-free. The engine steps a piezo through a
+stepper object (step_v, index, problems(steps), move(step), phase()) and
+discards the frames exposed while the piezo moved. The NI DAQ no longer
+holds piezo levels (its piezos only run the follow-the-frame-rate triangle),
+so nothing attaches a stepper now: the Phase view shows camera frames, and
+dummy mode's DemoInterferometer stays at phase 0.
 """
 
 import math
@@ -50,7 +52,7 @@ DEMO_RAD_PER_VOLT = 8 * math.pi
 DEMO_DEFORMATION_RATE = 0.25  # rad/s of the dummy deformation's slow cycle
 
 
-PiezoMoveError = daq.PiezoMoveError  # raised by PiezoStepper.move
+PiezoMoveError = daq.PiezoMoveError  # raised by a stepper's move
 
 
 def _planes(frames):
@@ -355,106 +357,6 @@ class PhaseState:
         angle = float(np.median(self.calibration))
         self.calibration = None
         return angle
-
-
-class PiezoStepper:
-    """Move one reference piezo to phase-step levels through the DAQ.
-
-    settings are the DAQ window's DaqSettings: the driver's voltage_v field
-    is the level of step 0 and step_v the voltage per step (a quarter wave
-    once calibrated). index says which driver this stepper moves (1 is Thor
-    1 on AO 1, 2 is Thor 2 on AO 0). The generator and the other driver's
-    settings are passed through unchanged, so a step never switches anything
-    else on or off. Instances are replaced, not changed, so the engine
-    thread never sees a half-updated stepper.
-    """
-
-    def __init__(self, controller, settings, simulated=False, index=1):
-        """Wrap a connected DAQ controller.
-
-        Args: controller is a daq.DaqController (or anything with
-            move_piezo(settings, volts, timeout, index)); settings is
-            daq.DaqSettings; simulated is True when the device drives
-            nothing; index is the piezo driver this stepper moves, 1 or 2.
-        Returns: None.
-        """
-        self.controller = controller
-        self.settings = settings
-        self.simulated = simulated
-        self.index = index
-        self.volts = None  # the level last reached, None before the first move
-
-    @property
-    def step_v(self):
-        """The voltage per phase step.
-
-        Args: None.
-        Returns: Volts at the DAQ.
-        """
-        return daq.pget(self.settings, self.index, "step_v")
-
-    def level(self, index_step):
-        """The DAQ voltage of one phase step.
-
-        Args: index_step is the step number, 0 first.
-        Returns: Volts.
-        """
-        return (daq.pget(self.settings, self.index, "voltage_v")
-                + index_step * self.step_v)
-
-    def problems(self, steps):
-        """Check that every step of a sequence can be driven.
-
-        Args: steps is the number of phase steps.
-        Returns: A list of sentences for the user; empty when it can run.
-        """
-        s = self.settings
-        which = "" if self.index == 1 else "second "
-        if not daq.piezo_assigned(s, self.index):
-            return [f"Assign the {which}piezo driver to an analog output in the "
-                    "NI DAQ window."]
-        if self.step_v <= 0:
-            return [f"Set the {which}piezo's step voltage above 0 V in the NI DAQ "
-                    "window."]
-        if self.level(0) < daq.PIEZO_FLOOR_V:
-            return [f"Phase steps would start at {self.level(0):.4g} V, below 0 V: the "
-                    f"piezo amplifier's input takes 0–{daq.MAX_VOLTS:g} V. Raise the "
-                    f"{which}piezo voltage in the NI DAQ window."]
-        peak = max(abs(self.level(0)), abs(self.level(steps - 1)))
-        limit = daq.pget(s, self.index, "limit_v")
-        if peak > limit:
-            return [f"Phase steps would reach {peak:.4g} V, above the {which}piezo's "
-                    f"{limit:g} V safety limit: lower the voltage or the step."]
-        return []
-
-    def move(self, index, timeout=MOVE_TIMEOUT_S):
-        """Drive the piezo to a step and wait until the DAQ has applied it.
-
-        Args: index is the step number; timeout is the longest wait in seconds.
-        Returns: None. Raises PiezoMoveError when the DAQ refuses, fails or
-            does not answer in time.
-        """
-        volts = self.level(index)
-        self.controller.move_piezo(self.settings, volts, timeout, self.index)
-        self.volts = volts
-
-    def phase(self):
-        """The phase the simulated piezo adds, for dummy mode's interferometer.
-
-        Args: None.
-        Returns: Radians (0 before the first move).
-        """
-        return 0.0 if self.volts is None else self.volts * DEMO_RAD_PER_VOLT
-
-    def with_step(self, step_v):
-        """Make a stepper like this one with another voltage per step.
-
-        Args: step_v is the new voltage per step.
-        Returns: A new PiezoStepper.
-        """
-        return PiezoStepper(self.controller,
-                            daq.pset(self.settings, self.index, step_v=step_v),
-                            self.simulated, self.index)
 
 
 class DemoInterferometer:

@@ -1526,7 +1526,7 @@ class Engine:
         if s.mode != "Phase" or s.raw_difference:
             return None
         if self._stepper is None:
-            return "Phase view needs the piezo: open Devices > NI DAQ"
+            return "Phase view has no piezo steps: the piezo runs its triangle"
         if self._phase_problem is not None:
             return "Phase view: the piezo steps need attention (see the log)"
         calibration = self._phase.calibration
@@ -1979,8 +1979,9 @@ class Engine:
                                "steps becomes the reference.")
             elif action == "calibrate_phase":
                 if self._stepper is None:
-                    self.log.warning("Calibrate phase step needs the piezo: connect "
-                                     "the NI DAQ and assign the piezo driver.")
+                    self.log.warning("Calibrate phase step needs piezo phase steps, "
+                                     "which the NI DAQ no longer drives: its piezos "
+                                     "run the frame-rate triangle.")
                 else:
                     self._phase.start_calibration()
                     self._phase.restart()

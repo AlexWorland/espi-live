@@ -1,18 +1,17 @@
 """NI DAQ outputs: a frequency generator and two piezo drivers on one NI device.
 
 The frequency generator excites the specimen (a sine on an analog output, or
-a square TTL wave from a counter on a PFI terminal). Each piezo driver sets
-one reference piezo's voltage: a held level for manual phase steps, a sine
-locked to the generator's frequency and phase (first driver only), or a
-triangle at its own frequency (the slow ramp a function generator used to
-feed the piezo amplifier). The USB-6251 BNC has two analog outputs, so the
-first driver (Thor 1) takes AO 1 and the second one (Thor 2) AO 0; with both
-drivers in use the frequency generator must be off or on a counter, and two
-triangles share one sample clock so they must run at the same frequency.
-Every voltage is clamped to a limit the user sets for the amplifier behind
-it. A piezo driver never goes below 0 V: the piezo amplifier (a Thorlabs
-MDT694A) takes 0-10 V on its EXT INPUT, and a negative input would drive the
-piezo below 0 V.
+a square TTL wave from a counter on a PFI terminal). The two piezo drivers
+(Thor 1 and Thor 2, one reference piezo each) have one switch between them:
+on, every assigned driver runs a triangle from PIEZO_FLOOR_V to PIEZO_TOP_V
+(0 to 9.5 V, hard-coded) at the one frequency the program works out from the
+shared camera frame rate (follow_frequency), so successive frames of every
+camera are the same phase step apart; off, every output is at 0 V. The
+USB-6251 BNC has two analog outputs, so the first driver takes AO 1 and the
+second AO 0; with both in use the frequency generator must be off or on a
+counter, and the triangles share the one AO sample clock. Nothing a piezo
+driver writes is ever below 0 V or above 9.5 V: the piezo amplifier (a
+Thorlabs MDT694A) takes 0-10 V on its EXT INPUT.
 
 pyLabLib's NIDAQ class does the device work on top of NI's ``nidaqmx``
 package; both are imported lazily, so the program runs without them. The
@@ -41,9 +40,11 @@ COUNTER_OUTPUTS = ("ctr0", "ctr1")
 OFF = ""  # an unassigned role
 PFI_TERMINALS = tuple(f"pfi{index}" for index in range(16))
 SIMULATED = "Simulated"  # device name of the stand-in that drives no hardware
-HOLD, SINE, TRIANGLE = "hold", "sine", "triangle"  # piezo modes
+HOLD, SINE, TRIANGLE = "hold", "sine", "triangle"  # what a Drive reports a piezo doing
 PIEZO_MODES = (HOLD, SINE, TRIANGLE)
 PIEZO_FLOOR_V = 0.0  # the piezo amplifier's input takes 0-10 V: never below this
+PIEZO_TOP_V = 9.5  # the triangle's top, hard-coded: nothing above it is ever sent
+PIEZO_SPAN_V = PIEZO_TOP_V - PIEZO_FLOOR_V
 
 TIMEBASE_HZ = 20e6  # AO sample clock timebase; the rate is this divided by a whole number
 COUNTER_TIMEBASE_HZ = 80e6  # fastest counter timebase (estimates the square wave's frequency)
@@ -61,17 +62,20 @@ MIN_TRIANGLE_HZ = 0.01
 MAX_TRIANGLE_HZ = 1000.0
 MAX_VOLTS = 10.0  # the AO range
 
-# The triangle's frequency can follow the camera: a steady ramp changes the
-# reference phase by the same amount between successive frames, set by the
-# ramp's speed and the frame rate. The piezo's phase per DAQ volt comes from
-# Calibrate phase step, or from numbers typed in for the HeNe laser.
+# The triangle's frequency follows the shared frame rate: a steady ramp
+# changes the reference phase by the same amount between successive frames,
+# set by the ramp's speed and the frame rate. The piezo's phase per DAQ volt
+# is a typed calibration (volts per 90°) or comes from the piezo's travel, the
+# amplifier gain and the mirror angle at the HeNe wavelength.
 HENE_WAVELENGTH_NM = 632.8  # the lab laser; the manual scale assumes it
 CALIBRATED, MANUAL = "calibrated", "manual"  # where the phase per volt comes from
 PIEZO_SCALES = (CALIBRATED, MANUAL)
 DEFAULT_PHASE_PER_FRAME_DEG = 180.0  # half a wavelength of path between frames
 MAX_PHASE_PER_FRAME_DEG = 360.0
 MAX_MIRROR_ANGLE_DEG = 80.0  # beyond this the path change is too small to trust
-FOLLOW_TOLERANCE = 0.03  # re-apply only when the frequency would move by more
+DEFAULT_FOLLOW_TOLERANCE_PCT = 3.0  # re-apply only when the frequency moves by more
+MIN_FOLLOW_TOLERANCE_PCT = 0.1
+MAX_FOLLOW_TOLERANCE_PCT = 50.0
 MIN_WRITE_S = 0.001  # pyLabLib writes at least this much waveform per start
 
 # The USB-6251 BNC's sockets, as printed on its panel. PFI 8-15, P0.0-7, +5 V
@@ -98,8 +102,6 @@ READBACK_TOLERANCE_V = 0.1  # how far a reading may be from what was written
 CHECK_INTERVAL_S = 1.0  # readback and watchdog period while connected
 WATCHDOG_S = 2.0  # outputs go to 0 V when the window has not polled for this long
 SELF_TEST_V = 0.5  # the level each output is stepped to by the self-test
-CHECKLIST_REQUIRED = ("Tick off the safety checklist in the NI DAQ window first: no drive "
-                      "signal goes to this device until it is done for this connection.")
 
 INSTALL_HINT = 'pip install pylablib-lightweight "nidaqmx>=1.4,<1.8"'
 _NI = None  # pylablib.devices.NI once loaded
@@ -261,12 +263,12 @@ def wiring(settings):
     if piezo_assigned(s, 1):
         found.append(Connection(
             pget(s, 1, "output"), PIEZO_ROLE, PIEZO_AMPLIFIER,
-            f"0–{MAX_VOLTS:g} V in; the amplifier adds its OUTPUT ADJ knob, so turn "
+            f"0–{PIEZO_TOP_V:g} V in; the amplifier adds its OUTPUT ADJ knob, so turn "
             "the knob to zero. Its OUTPUT stays on the piezo."))
     if piezo_assigned(s, 2):
         found.append(Connection(
             pget(s, 2, "output"), PIEZO_ROLE, PIEZO2_AMPLIFIER,
-            f"0–{MAX_VOLTS:g} V in; the amplifier adds its OUTPUT ADJ knob, so turn "
+            f"0–{PIEZO_TOP_V:g} V in; the amplifier adds its OUTPUT ADJ knob, so turn "
             "the knob to zero. Its OUTPUT stays on the second piezo. With both "
             "drivers in use the frequency generator needs a counter output (or "
             "must be off): there are only two analog outputs."))
@@ -283,44 +285,6 @@ def wiring(settings):
                                 "the specimen drive's input (shaker or tone amplifier)",
                                 f"Sine, at most the {s.generator_limit_v:g} V safety limit."))
     return found
-
-
-MDT694A_GAIN = 15.0  # V/V at its 150 V limit
-
-
-def checklist_items(settings):
-    """List what the user must confirm before drive signals reach a real device.
-
-    Args: settings is DaqSettings: only the roles it switches on get their
-        checks (an output that stays off is held at 0 V).
-    Returns: A list of sentences, one checkbox each; the last is always asked.
-    """
-    s = settings
-    items = []
-    for index in PIEZOS:
-        if not (pget(s, index, "on") and piezo_assigned(s, index)):
-            continue
-        which = "" if index == 1 else "second "
-        piezo = socket_label(pget(s, index, "output"))
-        items += [
-            f"The {which}MDT694A's OUTPUT ADJ knob is turned to zero (it adds to "
-            "the DAQ's voltage).",
-            f"Only the DAQ's {piezo} cable goes to the {which}MDT694A's EXT INPUT: "
-            "the Wavetek is unplugged from it.",
-            f"The {which}MDT694A's OUTPUT goes only to its piezo, never to the DAQ "
-            "(it reaches 150 V).",
-            f"The {which}piezo's safety limit here ({pget(s, index, 'limit_v'):g} V "
-            f"at the DAQ, about {pget(s, index, 'limit_v') * MDT694A_GAIN:.0f} V at "
-            f"the piezo) and that MDT694A's VOLT LIMIT suit this piezo.",
-        ]
-    if s.generator_on and s.generator_output != OFF:
-        where = socket_label(s.generator_terminal if s.generator_output.startswith("ctr")
-                             else s.generator_output)
-        items.append(f"The generator's {where} cable goes to the specimen drive's input, "
-                     f"which accepts its {s.generator_limit_v:g} V safety limit.")
-    items.append("Someone is watching the setup and knows that “All outputs to 0 V” "
-                 "stops everything.")
-    return items
 
 
 def output_label(output):
@@ -353,9 +317,8 @@ class DeviceInfo:
 
     `simulated` (the app's own SIMULATED stand-in) and `ni_simulated` (a device
     created as simulated in NI MAX, reported by NI-DAQmx) are different things:
-    only the first one skips the safety checklist. An NI MAX simulated device
-    is driven through the same DAQmx calls as hardware, so it is marked in its
-    label but gated exactly like a real device.
+    an NI MAX simulated device is driven through the same DAQmx calls as
+    hardware, so it is only marked in its label.
     """
 
     name: str
@@ -367,9 +330,7 @@ class DeviceInfo:
     def simulated(self):
         """Tell whether this is the stand-in that drives no hardware.
 
-        This is the app's own SIMULATED device only, never `ni_simulated`:
-        DaqController.is_armed lets this one through without the checklist, and
-        an NI MAX simulated device must still need it.
+        This is the app's own SIMULATED device only, never `ni_simulated`.
 
         Args: None.
         Returns: True for the simulated device.
@@ -407,7 +368,7 @@ class DeviceOutputs:
 
 @dataclass
 class DaqSettings:
-    """Output assignments and levels for the frequency generator and the piezo driver.
+    """Output assignments and levels for the frequency generator and the piezo drivers.
 
     Voltages are at the DAQ terminal, before any amplifier. An assigned
     output that is switched off is held at 0 V.
@@ -421,52 +382,31 @@ class DaqSettings:
     generator_amplitude_v: float = 0.1  # peak
     generator_offset_v: float = 0.0
     generator_limit_v: float = 1.0  # largest |V| the amplifier may receive
-    piezo_output: str = "ao1"  # an AO, or OFF
+    # The piezos: one switch for both. On, every assigned driver runs a
+    # triangle from PIEZO_FLOOR_V to PIEZO_TOP_V at piezo_frequency_hz, which
+    # the program sets from the shared frame rate (follow_frequency) and sets
+    # again when the rate moves it by more than piezo_follow_tolerance_pct.
     piezo_on: bool = False
-    piezo_mode: str = HOLD
-    piezo_voltage_v: float = 0.0  # the held level, or the sine's centre
-    piezo_amplitude_v: float = 0.0  # sine peak
-    piezo_phase_deg: float = 0.0  # sine phase relative to the generator
-    piezo_bottom_v: float = 0.0  # triangle's lowest level
-    piezo_top_v: float = 1.0  # triangle's highest level
-    piezo_frequency_hz: float = 0.25  # triangle frequency, on its own clock
-    piezo_step_v: float = 0.05  # what one Step button press adds
-    piezo_limit_v: float = 1.0
-    piezo_follow_fps: bool = False  # triangle frequency follows the camera's frame rate
+    piezo_frequency_hz: float = 0.25  # the triangles' frequency, on the shared AO clock
     piezo_phase_per_frame_deg: float = DEFAULT_PHASE_PER_FRAME_DEG
-    piezo_scale: str = CALIBRATED  # phase per volt: CALIBRATED or MANUAL
-    piezo_quarter_wave_v: float = 0.0  # DAQ volts per 90° from Calibrate phase step; 0: none
+    piezo_follow_tolerance_pct: float = DEFAULT_FOLLOW_TOLERANCE_PCT
+    # Thor 1 (defaults to AO 1) and its scale: phase per volt from a typed
+    # calibration (volts per 90°) or from manual numbers.
+    piezo_output: str = "ao1"  # an AO, or OFF
+    piezo_scale: str = MANUAL  # phase per volt: CALIBRATED or MANUAL
+    piezo_quarter_wave_v: float = 0.0  # DAQ volts per 90°; 0: none
     piezo_um_per_v: float = 0.1  # manual: piezo travel per volt at the piezo (PE4 ~15 µm/150 V)
     piezo_gain: float = 15.0  # manual: amplifier gain (MDT694A at its 150 V limit)
     piezo_angle_deg: float = 45.0  # manual: angle of incidence on the piezo mirror (lab: 45°)
-    # The second piezo driver (Thor 2), for a second camera's phase steps.
-    # It is unassigned until Apply saves settings that assign it, and its
+    # Thor 2, for a second camera's reference beam: unassigned until set. Its
     # natural output is AO 0, which the frequency generator would otherwise
-    # use: the USB-6251 BNC has only two analog outputs, so with both
-    # drivers in use the generator must be off or on a counter, and two
-    # triangles share one sample clock (one frequency between them).
+    # use: the USB-6251 BNC has only two analog outputs.
     piezo2_output: str = OFF  # an AO, or OFF
-    piezo2_on: bool = False
-    piezo2_mode: str = HOLD
-    piezo2_voltage_v: float = 0.0  # the held level, or the sine's centre
-    piezo2_amplitude_v: float = 0.0  # sine peak
-    piezo2_phase_deg: float = 0.0  # sine phase relative to the generator
-    piezo2_bottom_v: float = 0.0  # triangle's lowest level
-    piezo2_top_v: float = 1.0  # triangle's highest level
-    piezo2_frequency_hz: float = 0.25  # triangle frequency, on the shared clock
-    piezo2_step_v: float = 0.05  # what one Step button press adds
-    piezo2_limit_v: float = 1.0
-    piezo2_follow_fps: bool = False  # triangle frequency follows its camera's frame rate
-    piezo2_phase_per_frame_deg: float = DEFAULT_PHASE_PER_FRAME_DEG
-    piezo2_scale: str = CALIBRATED  # phase per volt: CALIBRATED or MANUAL
-    piezo2_quarter_wave_v: float = 0.0  # DAQ volts per 90° from Calibrate phase step; 0: none
-    piezo2_um_per_v: float = 0.1  # manual: piezo travel per volt at the piezo
-    piezo2_gain: float = 15.0  # manual: amplifier gain (MDT694A at its 150 V limit)
-    piezo2_angle_deg: float = 45.0  # manual: angle of incidence on the piezo mirror
-    # Which camera each driver steps, as the camera's profile key
-    # ("profiles/..."); "" leaves the driver to the displayed camera.
-    piezo_camera: str = ""
-    piezo2_camera: str = ""
+    piezo2_scale: str = MANUAL
+    piezo2_quarter_wave_v: float = 0.0
+    piezo2_um_per_v: float = 0.1
+    piezo2_gain: float = 15.0
+    piezo2_angle_deg: float = 45.0
 
     def to_dict(self):
         """Describe the settings for storage.
@@ -645,171 +585,206 @@ def triangle_wave(bottom, top, samples):
 def piezo_range(settings, index=1):
     """Work out the lowest and highest voltage a piezo driver produces.
 
-    Args: settings is DaqSettings (an unknown mode counts as a held level);
-        index is the driver, 1 or 2.
-    Returns: (lowest, highest) in volts at the DAQ.
+    Args: settings is DaqSettings; index is the driver, 1 or 2.
+    Returns: (lowest, highest) in volts at the DAQ: the triangle's
+        PIEZO_FLOOR_V to PIEZO_TOP_V while the piezo is on and the driver has
+        an output, otherwise (0, 0).
     """
-    mode = pget(settings, index, "mode")
-    if mode == SINE:
-        centre = pget(settings, index, "voltage_v")
-        swing = abs(pget(settings, index, "amplitude_v"))
-        return centre - swing, centre + swing
-    if mode == TRIANGLE:
-        bottom = pget(settings, index, "bottom_v")
-        top = pget(settings, index, "top_v")
-        return min(bottom, top), max(bottom, top)
-    voltage = pget(settings, index, "voltage_v")
-    return voltage, voltage
+    if settings.piezo_on and piezo_assigned(settings, index):
+        return PIEZO_FLOOR_V, PIEZO_TOP_V
+    return 0.0, 0.0
 
 
 def phase_per_volt(settings, index=1):
     """Work out the reference phase one DAQ volt on a piezo gives.
 
-    CALIBRATED uses the volts per 90° step that Calibrate phase step
-    measured. MANUAL uses the piezo's travel per volt, the amplifier gain and
-    the mirror's angle of incidence, at the HeNe wavelength: a mirror moved
-    by d changes the path by 2 d cos(angle), so the phase by
-    4 pi d cos(angle) / wavelength.
+    CALIBRATED uses the typed volts per 90° step. MANUAL uses the piezo's
+    travel per volt, the amplifier gain and the mirror's angle of incidence,
+    at the HeNe wavelength: a mirror moved by d changes the path by
+    2 d cos(angle), so the phase by 4 pi d cos(angle) / wavelength.
 
     Args: settings is DaqSettings; index is the piezo driver, 1 or 2.
     Returns: (radians per DAQ volt, "") or (None, a sentence saying what is
         missing).
     """
     s = settings
-    which = "" if index == 1 else "second "
     if pget(s, index, "scale") == CALIBRATED:
         quarter_wave = pget(s, index, "quarter_wave_v")
         if quarter_wave > 0:
             return (math.pi / 2) / quarter_wave, ""
-        return None, (f"Calibrate phase step has not measured the {which}piezo yet: "
-                      "run it in the Phase view on that camera, or choose Manual and "
-                      "type the piezo's numbers.")
+        return None, (f"Thor {index}'s volts per 90° is not set: type it, or choose "
+                      "Manual and type the piezo's numbers.")
     if pget(s, index, "scale") != MANUAL:
         return None, f"Unknown piezo scale {pget(s, index, 'scale')!r}."
     um_per_v = pget(s, index, "um_per_v")
     gain = pget(s, index, "gain")
     angle = pget(s, index, "angle_deg")
     if um_per_v <= 0 or gain <= 0:
-        return None, "The piezo's travel per volt and the amplifier gain must be above 0."
+        return None, (f"Thor {index}'s piezo travel per volt and amplifier gain must "
+                      "be above 0.")
     if not 0 <= angle <= MAX_MIRROR_ANGLE_DEG:
-        return None, (f"The mirror's angle of incidence must be between 0° and "
+        return None, (f"Thor {index}'s mirror angle must be between 0° and "
                       f"{MAX_MIRROR_ANGLE_DEG:g}°.")
-    travel_nm = um_per_v * 1000.0 * gain  # per DAQ volt
-    cosine = math.cos(math.radians(angle))
-    return 4 * math.pi * travel_nm * cosine / HENE_WAVELENGTH_NM, ""
+    metres = um_per_v * 1e-6 * gain  # mirror travel per DAQ volt
+    return 4 * math.pi * metres * math.cos(math.radians(angle)) / (
+        HENE_WAVELENGTH_NM * 1e-9), ""
 
 
-def follow_frequency(settings, fps, index=1):
-    """Work out the triangle frequency for a phase change per camera frame.
+def assigned_drivers(settings):
+    """List the piezo drivers that have an output.
 
-    The triangle covers its span up and back each cycle, so the DAQ voltage
-    moves at 2 (top - bottom) f volts a second, and the phase between
+    Args: settings is DaqSettings.
+    Returns: A tuple of driver indexes, 1 and/or 2.
+    """
+    return tuple(index for index in PIEZOS if piezo_assigned(settings, index))
+
+
+def lead_driver(settings):
+    """Choose the driver whose numbers set the shared triangle frequency.
+
+    Args: settings is DaqSettings.
+    Returns: 1 when Thor 1 has an output, else 2 when Thor 2 has, else 1.
+    """
+    drivers = assigned_drivers(settings)
+    return drivers[0] if drivers else 1
+
+
+def follow_frequency(settings, fps):
+    """Work out the triangle frequency for the phase change wanted per frame.
+
+    Each triangle covers PIEZO_SPAN_V up and back every cycle, so the DAQ
+    voltage moves at 2 x span x f volts a second, and the phase between
     successive frames is that times the phase per volt, divided by fps:
-    f = step x fps / (2 (top - bottom) x phase per volt).
+    f = step x fps / (2 x span x phase per volt), with the lead driver's
+    phase per volt (lead_driver).
 
-    Args: settings is DaqSettings in triangle mode; fps is the rate frames
-        arrive from the camera (0 or None when unknown); index is the piezo
-        driver, 1 or 2.
+    Args: settings is DaqSettings; fps is the shared frame rate (0 or None
+        when unknown).
     Returns: (frequency in Hz, "") or (None, a sentence saying why not).
     """
     s = settings
-    per_volt, reason = phase_per_volt(s, index)
+    per_volt, reason = phase_per_volt(s, lead_driver(s))
     if per_volt is None:
         return None, reason
-    per_frame = pget(s, index, "phase_per_frame_deg")
+    per_frame = s.piezo_phase_per_frame_deg
     if not 0 < per_frame <= MAX_PHASE_PER_FRAME_DEG:
         return None, (f"The phase per frame must be above 0° and at most "
                       f"{MAX_PHASE_PER_FRAME_DEG:g}°.")
-    bottom = pget(s, index, "bottom_v")
-    top = pget(s, index, "top_v")
-    span = top - bottom
-    if span <= 0:
-        return None, "The piezo triangle's top must be above its bottom."
     if not fps or fps <= 0:
-        return None, "Waiting for frames from the camera to measure its frame rate."
-    step = math.radians(per_frame)
-    return step * fps / (2 * span * per_volt), ""
+        return None, "Waiting for the cameras' frame rate."
+    return math.radians(per_frame) * fps / (2 * PIEZO_SPAN_V * per_volt), ""
 
 
-def follow_text(settings, fps, index=1):
-    """Describe the frequency a triangle follows, for the DAQ window.
+def phase_per_frame(settings, fps, index):
+    """Work out the phase step one driver makes between successive frames.
 
-    Args: settings is DaqSettings in triangle mode with that driver's
-        follow_fps on; fps is the paired camera's measured frame rate (0 or
-        None when unknown); index is the piezo driver, 1 or 2.
-    Returns: One sentence.
+    Args: settings is DaqSettings (its piezo_frequency_hz); fps is the shared
+        frame rate; index is the driver, 1 or 2.
+    Returns: Degrees, or None when that driver's scale or the frame rate is
+        unknown.
+    """
+    per_volt, _ = phase_per_volt(settings, index)
+    if per_volt is None or not fps or fps <= 0:
+        return None
+    return math.degrees(2 * PIEZO_SPAN_V * settings.piezo_frequency_hz * per_volt / fps)
+
+
+def scale_text(settings, index):
+    """Describe where a driver's phase per volt comes from.
+
+    Args: settings is DaqSettings; index is the driver, 1 or 2.
+    Returns: Text such as "calibrated 0.21 V per 90°" or "manual 0.1 µm/V ×
+        15 at 45°, 632.8 nm".
     """
     s = settings
-    frequency, reason = follow_frequency(s, fps, index)
+    if pget(s, index, "scale") == CALIBRATED:
+        return f"calibrated {pget(s, index, 'quarter_wave_v'):.4g} V per 90°"
+    return (f"manual {pget(s, index, 'um_per_v'):g} µm/V × {pget(s, index, 'gain'):g} "
+            f"at {pget(s, index, 'angle_deg'):g}°, {HENE_WAVELENGTH_NM:g} nm")
+
+
+def follow_text(settings, fps):
+    """Describe the frequency the triangles follow, for the windows and the control server.
+
+    Args: settings is DaqSettings; fps is the shared frame rate (0 or None
+        when unknown).
+    Returns: One or two sentences.
+    """
+    s = settings
+    frequency, reason = follow_frequency(s, fps)
     if frequency is None:
         return reason
     if not MIN_TRIANGLE_HZ <= frequency <= MAX_TRIANGLE_HZ:
-        return (f"Following {fps:.1f} fps would need {frequency:.4g} Hz, outside "
-                f"{MIN_TRIANGLE_HZ:g}–{MAX_TRIANGLE_HZ:,.0f} Hz: change Bottom and Top "
-                "(a wider span needs a lower frequency). The frequency is left as it is.")
-    if pget(s, index, "scale") == CALIBRATED:
-        scale = (f"calibrated {pget(s, index, 'quarter_wave_v'):.4g} V per 90°")
-    else:
-        scale = (f"manual {pget(s, index, 'um_per_v'):g} µm/V × {pget(s, index, 'gain'):g} "
-                 f"at {pget(s, index, 'angle_deg'):g}°, {HENE_WAVELENGTH_NM:g} nm")
-    lead = ("Follows the camera" if index == 1
-            else "The second piezo follows the camera")
-    return (f"{lead}: {frequency:.4g} Hz for "
-            f"{pget(s, index, 'phase_per_frame_deg'):g}° per frame at {fps:.1f} fps "
-            f"({scale}).")
+        return (f"{fps:.1f} fps would need {frequency:.4g} Hz, outside "
+                f"{MIN_TRIANGLE_HZ:g}–{MAX_TRIANGLE_HZ:,.0f} Hz: change the phase per "
+                "frame or the frame rate.")
+    lead = lead_driver(s)
+    text = (f"Triangles at {frequency:.4g} Hz for {s.piezo_phase_per_frame_deg:g}° per "
+            f"frame at {fps:.1f} fps (Thor {lead}: {scale_text(s, lead)}).")
+    drivers = assigned_drivers(s)
+    if len(drivers) > 1:
+        other = 2 if lead == 1 else 1
+        degrees = phase_per_frame(replace(s, piezo_frequency_hz=frequency), fps, other)
+        if degrees is None:
+            text += f" Thor {other}'s scale is not set, so its phase per frame is unknown."
+        elif abs(degrees - s.piezo_phase_per_frame_deg) >= 1:
+            text += (f" Thor {other} gets {degrees:.0f}° per frame: its calibration "
+                     "differs and both triangles span the same 0–9.5 V.")
+    return text
 
 
-def followed(settings, fps, index=1):
-    """Settings with a triangle's frequency set from the frame rate, if it changed enough.
+def followed(settings, fps):
+    """Settings with the triangle frequency set from the frame rate, if it moved enough.
 
-    Args: settings is DaqSettings; fps is the paired camera's measured frame
-        rate; index is the piezo driver, 1 or 2.
-    Returns: New DaqSettings when that driver's triangle follows the frame
-        rate and its frequency would move by more than FOLLOW_TOLERANCE (and
-        stay within the triangle's range), otherwise None.
+    Args: settings is DaqSettings; fps is the shared frame rate.
+    Returns: New DaqSettings when the piezo is on with a driver assigned and
+        the frequency the rate needs is in range and differs from the current
+        one by more than piezo_follow_tolerance_pct, otherwise None.
     """
     s = settings
-    if not (pget(s, index, "follow_fps") and pget(s, index, "mode") == TRIANGLE
-            and piezo_assigned(s, index)):
+    if not (s.piezo_on and assigned_drivers(s)):
         return None
-    frequency, _ = follow_frequency(s, fps, index)
+    frequency, _ = follow_frequency(s, fps)
     if frequency is None or not MIN_TRIANGLE_HZ <= frequency <= MAX_TRIANGLE_HZ:
         return None
-    old = pget(s, index, "frequency_hz")
-    if old > 0 and abs(frequency - old) <= FOLLOW_TOLERANCE * old:
+    old = s.piezo_frequency_hz
+    if old > 0 and abs(frequency - old) <= s.piezo_follow_tolerance_pct / 100 * old:
         return None
-    return pset(s, index, frequency_hz=frequency)
+    return replace(s, piezo_frequency_hz=frequency)
+
+
+def piezo_switched(settings, on, fps):
+    """The settings that switch both piezos on (at the frequency the rate needs) or off.
+
+    Args: settings is DaqSettings; on is the Piezo on checkbox; fps is the
+        shared frame rate.
+    Returns: (DaqSettings, "") or, when the piezos cannot start, (None, a
+        sentence saying why).
+    """
+    if not on:
+        return replace(settings, piezo_on=False), ""
+    s = replace(settings, piezo_on=True)
+    if not assigned_drivers(s):
+        return None, ("Neither Thor 1 nor Thor 2 has an output: assign one in "
+                      "Devices > NI DAQ.")
+    frequency, reason = follow_frequency(s, fps)
+    if frequency is None:
+        return None, reason
+    if not MIN_TRIANGLE_HZ <= frequency <= MAX_TRIANGLE_HZ:
+        return None, follow_text(s, fps)
+    return replace(s, piezo_frequency_hz=frequency), ""
 
 
 def drives(settings):
     """Tell whether settings send any drive signal.
 
     Args: settings is DaqSettings.
-    Returns: True when the generator or a piezo driver is switched on and
-        assigned.
+    Returns: True when the generator is switched on and assigned, or the
+        piezo is on with a driver assigned.
     """
     s = settings
-    return (s.generator_on and s.generator_output != OFF) or any(
-        pget(s, index, "on") and piezo_assigned(s, index) for index in PIEZOS)
-
-
-def driven_roles(settings):
-    """Name each role the settings switch on, with the socket it drives.
-
-    Args: settings is DaqSettings.
-    Returns: A frozenset of (PIEZO_ROLE, AO channel) per switched-on driver
-        and (GENERATOR_ROLE, output, PFI terminal or ""); the safety
-        checklist must cover each one.
-    """
-    s = settings
-    roles = set()
-    for index in PIEZOS:
-        if pget(s, index, "on") and piezo_assigned(s, index):
-            roles.add((PIEZO_ROLE, pget(s, index, "output"), ""))
-    if s.generator_on and s.generator_output != OFF:
-        terminal = s.generator_terminal if s.generator_output.startswith("ctr") else ""
-        roles.add((GENERATOR_ROLE, s.generator_output, terminal))
-    return frozenset(roles)
+    return (s.generator_on and s.generator_output != OFF) or bool(
+        s.piezo_on and assigned_drivers(s))
 
 
 def expected_levels(output_plan):
@@ -869,9 +844,11 @@ def problems(settings, outputs=None):
         found.append(f"This device has no {output_label(s.generator_output)} "
                      "for the frequency generator.")
     for index in PIEZOS:
-        found.extend(_piezo_problems(s, index, outputs))
-    outputs_taken = [pget(s, index, "output") for index in PIEZOS
-                     if piezo_assigned(s, index)]
+        output = pget(s, index, "output")
+        if output != OFF and output not in outputs.analog:
+            found.append(f"Thor {index} needs an analog output; {output_label(output)} "
+                         "is not one on this device.")
+    outputs_taken = [pget(s, index, "output") for index in assigned_drivers(s)]
     if s.generator_output in outputs.analog and s.generator_output in outputs_taken:
         found.append(f"The frequency generator and a piezo driver are both on "
                      f"{output_label(s.generator_output)}. Give each its own output.")
@@ -879,22 +856,25 @@ def problems(settings, outputs=None):
         found.append("Both piezo drivers are on the same output. The USB-6251 BNC "
                      "has only two analog outputs: give each driver its own "
                      "(the frequency generator then needs a counter, or must be off).")
-    triangles = [pget(s, index, "frequency_hz") for index in PIEZOS
-                 if pget(s, index, "on") and piezo_assigned(s, index)
-                 and pget(s, index, "mode") == TRIANGLE]
-    if len(triangles) > 1 and abs(triangles[0] - triangles[1]) > CLOSE_ENOUGH:
-        found.append("Both piezo triangles share the one analog-output sample clock: "
-                     "give them the same frequency, or hold one driver still.")
-    for name, limit in (("frequency generator", s.generator_limit_v),):
-        if not 0 < limit <= MAX_VOLTS:
-            found.append(f"The {name}'s safety limit must be above 0 V and at most "
-                         f"{MAX_VOLTS:g} V.")
-    for index in PIEZOS:
-        limit = pget(s, index, "limit_v")
-        if not 0 < limit <= MAX_VOLTS:
-            which = "" if index == 1 else "second "
-            found.append(f"The {which}piezo driver's safety limit must be above 0 V "
-                         f"and at most {MAX_VOLTS:g} V.")
+    if s.piezo_on:
+        if not outputs_taken:
+            found.append("The piezo is on, but neither Thor 1 nor Thor 2 has an output.")
+        if s.generator_on and s.generator_output in outputs.analog:
+            found.append("The piezo triangles and the generator's sine would share the "
+                         "one analog-output sample clock: put the frequency generator "
+                         "on a counter output, or switch it off.")
+        if not MIN_TRIANGLE_HZ <= s.piezo_frequency_hz <= MAX_TRIANGLE_HZ:
+            found.append(f"The piezo triangles' frequency must be between "
+                         f"{MIN_TRIANGLE_HZ:g} Hz and {MAX_TRIANGLE_HZ:,.0f} Hz.")
+        _, reason = follow_frequency(s, 1.0)  # the scale, whatever the frame rate
+        if reason:
+            found.append(reason)
+    if not MIN_FOLLOW_TOLERANCE_PCT <= s.piezo_follow_tolerance_pct <= MAX_FOLLOW_TOLERANCE_PCT:
+        found.append(f"The follow threshold must be between {MIN_FOLLOW_TOLERANCE_PCT:g} % "
+                     f"and {MAX_FOLLOW_TOLERANCE_PCT:g} %.")
+    if not 0 < s.generator_limit_v <= MAX_VOLTS:
+        found.append(f"The frequency generator's safety limit must be above 0 V and at "
+                     f"most {MAX_VOLTS:g} V.")
     counter = s.generator_output in outputs.counters
     if counter and s.generator_terminal not in outputs.terminals:
         found.append(f"Choose a PFI terminal for {output_label(s.generator_output)}.")
@@ -910,72 +890,6 @@ def problems(settings, outputs=None):
     return found
 
 
-def _piezo_problems(settings, index, outputs):
-    """List what is wrong with one piezo driver's settings.
-
-    Args: settings is DaqSettings; index is the driver, 1 or 2; outputs is
-        the device's DeviceOutputs.
-    Returns: A list of sentences; empty when the driver can run as set.
-    """
-    s = settings
-    found = []
-    which = "" if index == 1 else "second "
-    output = pget(s, index, "output")
-    if output != OFF and output not in outputs.analog:
-        found.append(f"The {which}piezo driver needs an analog output; "
-                     f"{output_label(output)} is not one on this device.")
-    if output == OFF:
-        return found
-    lowest, highest = piezo_range(s, index)
-    peak = max(abs(lowest), abs(highest))
-    limit = pget(s, index, "limit_v")
-    if peak > limit:
-        found.append(f"The {which}piezo driver would reach {peak:g} V, above its "
-                     f"{limit:g} V limit.")
-    if lowest < PIEZO_FLOOR_V:
-        found.append(f"The {which}piezo driver would go down to {lowest:g} V. The piezo "
-                     f"amplifier's input takes 0–{MAX_VOLTS:g} V (a negative input "
-                     "drives the piezo below 0 V): keep every level at 0 V or above.")
-    found.extend(_piezo_mode_problems(s, index, outputs))
-    return found
-
-
-def _piezo_mode_problems(settings, index, outputs):
-    """Check the rules of one piezo driver's mode.
-
-    Args: settings is DaqSettings with that driver assigned; index is the
-        driver, 1 or 2; outputs is the device's DeviceOutputs.
-    Returns: A list of sentences; empty when the mode can run.
-    """
-    s = settings
-    which = "" if index == 1 else "second "
-    sine_generator = s.generator_on and s.generator_output in outputs.analog
-    mode = pget(s, index, "mode")
-    if mode not in PIEZO_MODES:
-        return [f"Unknown piezo mode {mode!r}."]
-    if mode == SINE and pget(s, index, "on") and not sine_generator:
-        return [f"A {which}piezo sine follows the frequency generator: put the "
-                "generator on an analog output and switch it on."]
-    if mode != TRIANGLE:
-        return []
-    found = []
-    if pget(s, index, "top_v") <= pget(s, index, "bottom_v"):
-        found.append(f"The {which}piezo triangle's top must be above its bottom.")
-    elif pget(s, index, "follow_fps"):
-        _, reason = follow_frequency(s, 1.0, index)  # the scale, whatever the frame rate
-        if reason:
-            found.append(reason)
-    frequency = pget(s, index, "frequency_hz")
-    if not MIN_TRIANGLE_HZ <= frequency <= MAX_TRIANGLE_HZ:
-        found.append(f"The {which}piezo triangle's frequency must be between "
-                     f"{MIN_TRIANGLE_HZ:g} Hz and {MAX_TRIANGLE_HZ:,.0f} Hz.")
-    if pget(s, index, "on") and sine_generator:
-        found.append(f"A {which}piezo triangle runs at its own frequency, but both analog "
-                     "outputs share one sample clock: switch the frequency generator "
-                     "off, or put it on a counter output.")
-    return found
-
-
 def plan(settings, outputs=None):
     """Work out the device writes for valid settings.
 
@@ -988,7 +902,8 @@ def plan(settings, outputs=None):
     if found:
         raise ValueError(" ".join(found))
     s = settings
-    piezo_outputs = tuple(pget(s, index, "output") for index in PIEZOS)
+    drivers = assigned_drivers(s)
+    piezo_outputs = tuple(pget(s, index, "output") for index in drivers)
     analog = tuple(channel for channel in outputs.analog
                    if channel in (s.generator_output,) + piezo_outputs)
     sine = s.generator_on and s.generator_output in outputs.analog
@@ -1017,64 +932,24 @@ def plan(settings, outputs=None):
                      f"{terminal_label(s.generator_terminal)}")
     if not s.generator_on and s.generator_output != OFF:
         parts.append(f"generator {output_label(s.generator_output)} off")
-    # Both piezo triangles share the AO sample clock (problems() has checked
-    # that their frequencies agree), so one rate and cycle length serve them.
-    triangles = [index for index in PIEZOS
-                 if pget(s, index, "on") and piezo_assigned(s, index)
-                 and pget(s, index, "mode") == TRIANGLE]
-    if triangles:
-        rate, samples, piezo_frequency = choose_timing(
-            pget(s, triangles[0], "frequency_hz"), len(analog))
+    where = " and ".join(f"Thor {index} {output_label(pget(s, index, 'output'))}"
+                         for index in drivers)
+    if s.piezo_on and drivers:
+        # One triangle for every driver: they share the AO sample clock.
+        rate, samples, piezo_frequency = choose_timing(s.piezo_frequency_hz, len(analog))
         buffer_samples = _buffer_samples(rate, samples)
-    for index in PIEZOS:
-        part = _piezo_plan(s, index, analog, values, rate, samples,
-                           piezo_frequency if triangles else 0.0)
-        if part:
-            parts.append(part)
+        wave = triangle_wave(PIEZO_FLOOR_V, PIEZO_TOP_V, samples)
+        for output in piezo_outputs:
+            values[output] = wave
+        parts.append(f"piezo triangle {PIEZO_FLOOR_V:g}–{PIEZO_TOP_V:g} V on {where} at "
+                     f"{piezo_frequency:.6g} Hz (asked {s.piezo_frequency_hz:.6g}); "
+                     f"{samples} samples per cycle at {rate:,.0f} S/s")
+    elif drivers:
+        parts.append(f"piezo off: {where} at 0 V")
     summary = "; ".join(parts) if parts else "no outputs assigned"
     return OutputPlan(analog, rate, samples, buffer_samples, values, counter,
                       frequency, piezo_frequency, summary,
                       describe_drive(s, outputs, frequency, piezo_frequency))
-
-
-def _piezo_plan(settings, index, analog, values, rate, samples, piezo_frequency):
-    """Add one piezo driver's part to the plan: its values and a summary line.
-
-    Args: settings is DaqSettings that problems() accepts; index is the
-        driver, 1 or 2; analog is the tuple of AO channels in use; values is
-        the dict plan() fills, channel to a float or a 1-D array; rate and
-        samples are the shared AO clock's rate and cycle length (0 for a
-        constant plan); piezo_frequency is the triangle's real frequency
-        (0 otherwise).
-    Returns: One summary sentence.
-    """
-    s = settings
-    output = pget(s, index, "output")
-    if output == OFF:
-        return ""
-    which = "" if index == 1 else "second "
-    label = output_label(output)
-    if not pget(s, index, "on"):
-        values[output] = 0.0
-        return f"{which}piezo {label} off (0 V)"
-    mode = pget(s, index, "mode")
-    if mode == SINE:
-        shift = math.radians(pget(s, index, "phase_deg"))
-        phase = 2 * math.pi * np.arange(samples) / samples + shift
-        values[output] = (pget(s, index, "voltage_v")
-                          + pget(s, index, "amplitude_v") * np.sin(phase))
-        return (f"{which}piezo {label} sine {pget(s, index, 'amplitude_v'):g} V peak at "
-                f"{pget(s, index, 'phase_deg'):g}°, centre "
-                f"{pget(s, index, 'voltage_v'):g} V")
-    if mode == TRIANGLE:
-        values[output] = triangle_wave(pget(s, index, "bottom_v"),
-                                       pget(s, index, "top_v"), samples)
-        return (f"{which}piezo {label} triangle {pget(s, index, 'bottom_v'):g}–"
-                f"{pget(s, index, 'top_v'):g} V at {piezo_frequency:.6g} Hz "
-                f"(asked {pget(s, index, 'frequency_hz'):g}); {samples} samples "
-                f"per cycle at {rate:,.0f} S/s")
-    values[output] = float(pget(s, index, "voltage_v"))
-    return f"{which}piezo {label} holds {pget(s, index, 'voltage_v'):g} V"
 
 
 def describe_drive(settings, outputs, frequency, piezo_frequency=0.0):
@@ -1083,7 +958,7 @@ def describe_drive(settings, outputs, frequency, piezo_frequency=0.0):
     Args: settings is the DaqSettings plan() accepted; outputs is the
         device's DeviceOutputs; frequency is the generator's real frequency
         (0 when it is off); piezo_frequency is the piezo triangles' real
-        frequency (0 for other modes).
+        frequency (0 when the piezo is off).
     Returns: A Drive.
     """
     s = settings
@@ -1092,39 +967,16 @@ def describe_drive(settings, outputs, frequency, piezo_frequency=0.0):
         waveform, amplitude = "sine", s.generator_amplitude_v
     elif s.generator_on and s.generator_output in outputs.counters:
         waveform = "square"
-    parts = [_describe_piezo_drive(s, index, outputs, frequency,
-                                   piezo_frequency) for index in PIEZOS]
-    first, second = parts
+    centre, swing = (PIEZO_FLOOR_V + PIEZO_TOP_V) / 2, PIEZO_SPAN_V / 2
+    first, second = (
+        (TRIANGLE, centre, swing, 0.0, piezo_frequency)
+        if s.piezo_on and piezo_assigned(s, index) else ("", 0.0, 0.0, 0.0, 0.0)
+        for index in PIEZOS)
     return Drive(waveform, frequency if waveform else 0.0, amplitude,
                  s.generator_offset_v if waveform == "sine" else 0.0,
                  first[0], first[1], first[2], first[3],
                  outputs.device.label, outputs.device.simulated, first[4],
                  second[0], second[1], second[2], second[3], second[4])
-
-
-def _describe_piezo_drive(settings, index, outputs, frequency, piezo_frequency):
-    """Describe one piezo driver's output for the ESPI simulation.
-
-    Args: settings is the DaqSettings plan() accepted; index is the driver,
-        1 or 2; outputs is the device's DeviceOutputs; frequency is the
-        generator's real frequency (0 when it is off); piezo_frequency is
-        the triangles' real frequency (0 otherwise).
-    Returns: (mode, centre, swing, phase_deg, triangle_frequency) for the
-        simulation; all empty or 0 when the driver produces nothing.
-    """
-    s = settings
-    on = pget(s, index, "on") and piezo_assigned(s, index)
-    mode = pget(s, index, "mode") if on else ""
-    if mode == SINE:
-        return (mode, pget(s, index, "voltage_v"), abs(pget(s, index, "amplitude_v")),
-                pget(s, index, "phase_deg"), 0.0)
-    if mode == TRIANGLE:
-        bottom, top = pget(s, index, "bottom_v"), pget(s, index, "top_v")
-        return (mode, (bottom + top) / 2, abs(top - bottom) / 2, 0.0,
-                piezo_frequency)
-    if mode == HOLD:
-        return (mode, pget(s, index, "voltage_v"), 0.0, 0.0, 0.0)
-    return ("", 0.0, 0.0, 0.0, 0.0)
 
 
 class SimulatedBackend:
@@ -1453,17 +1305,13 @@ class DaqController:
     DeviceInfo, reason or None)), "connected" (DeviceOutputs), "applied"
     (OutputPlan), "rejected" (list of problems), "zeroed", "failed" (text),
     "fault" (text: a self-check set every output to 0 V), "self_test"
-    ((passed, list of lines)) and "closed". move_piezo() is the one blocking
-    call: the camera engine uses it to step the piezo between frames for
-    phase-shifting ESPI.
+    ((passed, list of lines)) and "closed".
 
     Self-checks, while a device is connected: every AO is set to 0 V on
     connecting; about once a second the outputs are read back through the
     device's internal channels and compared with what was written; and when
     heartbeat() has been called (by the window) but not for WATCHDOG_S while
-    an output is on, everything goes to 0 V. A real device takes no drive
-    signal until arm() has recorded the safety checklist for this connection
-    and output assignment.
+    an output is on, everything goes to 0 V.
     """
 
     def __init__(self, log, backend_factory=None, clock=time.monotonic):
@@ -1479,7 +1327,6 @@ class DaqController:
         self.backend_factory = backend_factory or default_backend
         self.clock = clock
         self._beat = None  # when the window last called heartbeat()
-        self._armed = (None, frozenset())  # device name, roles the checklist covered
         self.expected = {}  # worker thread only: channel -> (lowest, highest) volts
         self._faulted = False  # worker thread only: a self-check fault is reported once
         self.events = queue.SimpleQueue()
@@ -1519,47 +1366,6 @@ class DaqController:
         """
         self._beat = self.clock()
 
-    def arm(self, settings):
-        """Record that the safety checklist was ticked off for the roles switched on.
-
-        Each role it covered (and the socket it drives) stays allowed for the
-        connected device until the next connection.
-
-        Args: settings is the DaqSettings the checklist was shown for.
-        Returns: None.
-        """
-        with self._lock:
-            device = self._status["device"]
-            name = device.name if device else None
-            covered = self._armed[1] if self._armed[0] == name else frozenset()
-            self._armed = (name, covered | driven_roles(settings))
-
-    def is_armed(self, settings):
-        """Tell whether drive signals may go to the device with these settings.
-
-        Args: settings is DaqSettings.
-        Returns: True for the simulated device, or when the checklist covered
-            every role these settings switch on (with its socket) for the
-            connected device.
-        """
-        with self._lock:
-            device = self._status["device"]
-            if device is not None and device.simulated:
-                return True
-            return device is not None and self._armed[0] == device.name and \
-                driven_roles(settings) <= self._armed[1]
-
-    def checklist_done(self):
-        """Tell whether the checklist was ticked off for anything on this connection.
-
-        Args: None.
-        Returns: True once arm() covered at least one role of the connected device.
-        """
-        with self._lock:
-            device = self._status["device"]
-            return device is not None and self._armed[0] == device.name and \
-                bool(self._armed[1])
-
     def status(self):
         """Report the device and what it is producing.
 
@@ -1570,34 +1376,6 @@ class DaqController:
         """
         with self._lock:
             return dict(self._status)
-
-    def move_piezo(self, settings, volts, timeout, index=1):
-        """Hold one piezo at a level and wait until the device has it.
-
-        That piezo is switched on in hold mode at volts; every other output
-        keeps the values last applied (so one driver's phase step never
-        moves the other driver's level). Unlike request("apply"), nothing is
-        put on the events queue, so stepping does not flood the DAQ window.
-
-        Args: settings is DaqSettings (used as the base when nothing has
-            been applied since connecting); volts is the piezo level at the
-            DAQ; timeout is the longest wait in seconds; index is the piezo
-            driver, 1 or 2.
-        Returns: The OutputPlan written. Raises PiezoMoveError when there is
-            no device, the level breaks a rule (the safety limit), the device
-            fails or it does not answer within timeout.
-        """
-        reply = queue.SimpleQueue()
-        self.request("piezo", settings=settings, volts=float(volts), index=index,
-                     reply=reply)
-        try:
-            ok, result = reply.get(timeout=timeout)
-        except queue.Empty:
-            raise PiezoMoveError(f"the DAQ did not apply {volts:g} V within "
-                                 f"{timeout:g} s") from None
-        if not ok:
-            raise PiezoMoveError(result)
-        return result
 
     def shutdown(self, timeout):
         """Set every output to 0 V, disconnect and wait for the thread.
@@ -1641,7 +1419,7 @@ class DaqController:
             if action is not None:
                 name = "self-check" if action == "check" else action
                 self._handle(name, getattr(self, f"_do_{action}"), **payload)
-            if self.clock() >= next_check:  # also between busy phase steps
+            if self.clock() >= next_check:  # also between busy requests
                 next_check = self.clock() + CHECK_INTERVAL_S
                 self._handle("self-check", self._do_check)
 
@@ -1714,8 +1492,6 @@ class DaqController:
         backend = self.backend_factory(device)
         self.outputs = backend.open(device)
         self.backend = backend
-        with self._lock:
-            self._armed = (None, frozenset())  # the checklist is ticked again per connection
         backend.zero_all()  # clear anything a crash or another program left on
         self.expected = {channel: (0.0, 0.0) for channel in self.outputs.analog}
         self._faulted = False
@@ -1735,8 +1511,6 @@ class DaqController:
             self.events.put(("rejected", ["Connect to a device first."]))
             return
         found = problems(settings, self.outputs)
-        if not found and drives(settings) and not self.is_armed(settings):
-            found = [CHECKLIST_REQUIRED]
         if found:
             self.events.put(("rejected", found))
             return
@@ -1759,42 +1533,6 @@ class DaqController:
         self._set_status(active=active, summary=output_plan.summary, settings=settings)
         return output_plan
 
-    def _do_piezo(self, settings, volts, index, reply):
-        """Write one phase-step level and answer the waiting move_piezo().
-
-        The level is written on top of the settings last applied, so only
-        this driver's output changes (the other driver and the generator
-        keep what they produce). When nothing has been applied since
-        connecting, the caller's settings are the base.
-
-        Args: settings is DaqSettings (used as the base when nothing has
-            been applied); volts is the level to hold; index is the piezo
-            driver, 1 or 2; reply is the queue move_piezo() waits on, given
-            (True, OutputPlan) or (False, reason).
-        Returns: None. A device failure is answered, then raised for _run.
-        """
-        if self.backend is None:
-            reply.put((False, "the NI DAQ is not connected"))
-            return
-        applied = self._status["settings"]
-        base = applied if applied is not None else settings
-        wanted = pset(base, index, on=True, mode=HOLD, voltage_v=float(volts))
-        found = problems(wanted, self.outputs)
-        if not found and not self.is_armed(wanted):
-            found = [CHECKLIST_REQUIRED]
-        if found:
-            reply.put((False, " ".join(found)))
-            return
-        try:
-            output_plan = self._write(wanted)
-        except Exception as exc:
-            reply.put((False, f"{type(exc).__name__}: {exc}"))
-            raise
-        prefix = "NI DAQ phase step: " if index == 1 else \
-            "NI DAQ phase step (second piezo): "
-        self.log.debug(prefix + output_plan.summary)
-        reply.put((True, output_plan))
-
     def _do_zero(self):
         """Set every output to 0 V.
 
@@ -1811,8 +1549,8 @@ class DaqController:
     def _do_self_test(self):
         """Step each analog output to SELF_TEST_V and back to 0 V, reading it back.
 
-        Every output is left at 0 V afterwards. Needs no checklist: the
-        window asks for the piezo amplifier to be off first.
+        Every output is left at 0 V afterwards. The window asks for the piezo
+        amplifiers to be off first.
 
         Args: None.
         Returns: None; the result is a "self_test" event (passed, lines).
