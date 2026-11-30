@@ -985,6 +985,30 @@ python -m espi_live</code></pre>
           noise</strong> with the drive off to measure it. No preset changes
           exposure, gain, frame rate or recording, and each turns off the
           fringe-enhancement and display controls it does not use.</p>
+        <p id="draw-region"><strong>Draw region</strong> limits the processing
+          to part of the image, such as the sample. Switch to Raw view to see
+          the whole sample, press Draw region and click around it: each click
+          drops a yellow corner dot, the dots are joined in click order, a
+          dashed line runs from the last corner to the cursor, and from the
+          third corner another dashed line shows where the outline will close
+          (at the larger first dot). <strong>Undo point</strong> removes the
+          last corner (so do <kbd>Backspace</kbd>, <kbd>Delete</kbd> and
+          <kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>⌘</kbd>+<kbd>Z</kbd> on a Mac,
+          after a click on the image) and <strong>Clear points</strong>
+          removes them all while you keep drawing. Press
+          <strong>Apply</strong> with at least three corners. Previous,
+          Reference, Phase and Raw difference then process only the pixels
+          inside the region and show the rest black, on screen and in saved
+          frames and recordings. Auto stretch and Fixed gain measure their
+          levels inside it (the status bar then reads <em>Input
+          (region)</em>), and so do Calibrate noise, the beam-brightness
+          correction and the comparison window's difference. Raw view still
+          shows the whole frame, with the outline over it (the outline itself
+          is never saved). <strong>Use full frame</strong> removes the region
+          and goes back to processing the whole frame; in split view it
+          clears both cameras' regions. Turning Draw region off cancels a
+          drawing and keeps the region you had. While drawing, zoom with the
+          wheel and pan with a right-drag.</p>
         <p><strong>Processing starts off.</strong> At every launch, every
           camera, the analog one included, starts in Raw view with its
           processing off, so Raw, Previous and Reference show plain frames and

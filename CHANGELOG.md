@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-11-29 — Draw region shows its corners, has Undo point and Clear points, and applies to every processed view
+
+### Previous state
+
+- With the GPU image view (the default), clicks while **Draw region** was on drew nothing: the corners and outline were painted only while the Pixels window's square was showing. The CPU view showed small hollow circles joined by a thin line.
+- There was no way to take back a misplaced corner other than turning Draw region off and starting again. The button that removed a saved region was labelled **Clear**.
+- The region was used only by the Previous and Reference views. The Phase view, Raw difference, the comparison window's difference in Raw view and Calibrate noise still worked on the whole frame (or the region's whole bounding box).
+
+### Current state
+
+- Each click while drawing drops a yellow corner dot on a dark border (the first one larger, where the outline closes). The dots are joined in click order, a dashed line runs from the last corner to the cursor, and from the third corner a dashed line shows where the outline will close. This works in the GPU and CPU views and on both panes in split view.
+- New **Undo point** removes the last corner (also <kbd>Backspace</kbd>, <kbd>Delete</kbd> or <kbd>Ctrl</kbd>+<kbd>Z</kbd>/<kbd>⌘</kbd>+<kbd>Z</kbd> on the image) and new **Clear points** removes every corner while you keep drawing; both are greyed out until there is a corner. The saved region stays until **Apply** replaces it.
+- **Clear** is now **Use full frame**: it removes the region and goes back to processing the whole frame. In split view it clears both cameras' regions.
+- Every processing pipeline uses the region: Previous, Reference, Phase and Raw difference process only the pixels inside it and show the rest black (on screen, in saved frames and in recordings). Auto stretch, Fixed gain and Local normalization measure their levels inside it, and the status bar then reads **Input (region)**. Calibrate noise, the beam-brightness correction and the comparison window's difference in Raw view also use only the inside. A new outline restarts the stretch range and peak hold.
+- Raw view still shows the whole frame with the outline over it, so the region can be redrawn. The log records each new region and when it is cleared.
+
 ## 2026-11-29 — One frame rate for every camera, one Piezo on switch, frame buffers
 
 ### Previous state
