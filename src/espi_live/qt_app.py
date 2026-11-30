@@ -59,7 +59,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QApplication, 
 
 from espi_live import (camera, camera_models, camera_reports, capture_uploads, codex, control,
                        daq, error_reports, feedback, iphone, log_uploads, paths,
-                       phase, profiles, simulation, source_code, step_tuning,
+                       phase, profiles, rate_sync, simulation, source_code,
                        tips, ui_scale, updater)
 from espi_live.channels import demo_channels, open_camera_channels, restore_channel
 from espi_live.engine import LABVIEW_FLOW, FramePacket
@@ -2675,13 +2675,29 @@ class PixelSquareDialog(QDialog):
 DAQ_POLL_MS = 100
 DAQ_SHUTDOWN_S = 5.0  # longest wait for the DAQ to reach 0 V at exit
 DAQ_SETTINGS_KEY = "daq/settings"
+FRAME_BUFFER_KEY = "camera/frame_buffer"  # Auto or a tier in MB, kept between runs
+MATCH_RATE_TIP = (
+    "Find the frame rate every FLIR (and dummy-mode) camera's processing keeps up "
+    "with: the cameras run at the highest rate they all reach for a few seconds "
+    "while the app measures how fast it processes each one, then all of them, and "
+    "the piezo triangles, are set to 90% of the slowest. It also runs by itself "
+    "when the cameras start. A camera that falls behind later lowers the rate.")
+FRAME_BUFFER_TIP = (
+    "How much memory each FLIR camera's frame queue gets. Frames wait there, oldest "
+    "first, while processing catches up, so none is dropped. Auto picks the largest "
+    "of 4 GB, 2 GB, 1 GB and 512 MB that fits in half the memory free when the first "
+    "camera opens. A new size applies the next time a camera opens.")
+FRAME_BUFFER_CHOICES = ((camera.BUFFER_AUTO, "Auto"),) + tuple(
+    (tier, camera.tier_label(tier)) for tier in camera.BUFFER_TIERS_MB)
 DAQ_TITLE = "Frequency generator and piezo (NI DAQ)"
 GENERATOR_KINDS = {"ao": "sine", "ctr": "square, 5 V TTL"}
-PIEZO_MODE_TEXT = ((daq.HOLD, "Hold a voltage"),
-                   (daq.SINE, "Sine at the generator's frequency"),
-                   (daq.TRIANGLE, "Triangle at its own frequency"))
-PIEZO_SCALE_TEXT = ((daq.CALIBRATED, "Calibrated (Calibrate phase step)"),
-                    (daq.MANUAL, "Manual (typed in)"))
+PIEZO_SCALE_TEXT = ((daq.MANUAL, "Manual (typed in)"),
+                    (daq.CALIBRATED, "Calibrated (volts per 90°)"))
+PIEZO_ON_TIP = (f"Start both reference piezos: every assigned driver (Thor 1, Thor 2) runs a "
+                f"{daq.PIEZO_FLOOR_V:g}–{daq.PIEZO_TOP_V:g} V triangle at the one frequency the "
+                "shared camera frame rate needs for the phase per frame set in Devices > "
+                "NI DAQ, and follows the rate when it changes. Untick to put every piezo "
+                "output at 0 V. Connects the saved NI DAQ if it is not connected yet.")
 PHASE_STEP_TEXT = ((5, "5-step (Hariharan)"), (4, "4-step"))
 PHASE_MESSAGE_MS = 10000  # how long phase-step notices stay in the status bar
 
@@ -2729,12 +2745,15 @@ def generator_choice_text(output):
 
 
 class DaqDialog(QDialog):
-    """Assign NI DAQ outputs to the frequency generator and the piezo driver.
+    """Assign NI DAQ outputs to the frequency generator and the two piezo drivers.
 
     The window edits DaqSettings and sends them to the window's
-    DaqController, which owns the device on its own thread. Closing the
-    window leaves the outputs running; they go to 0 V with "All outputs to
-    0 V", on an error, and when ESPI live closes.
+    DaqController, which owns the device on its own thread. The piezos have
+    one switch, Piezo on (the same switch as the main window's): ticked,
+    every assigned driver runs the 0–9.5 V triangle at the frequency the
+    shared frame rate needs, which the program works out and keeps up to
+    date. Closing the window leaves the outputs running; they go to 0 V with
+    "All outputs to 0 V", on an error, and when ESPI live closes.
     """
 
     def __init__(self, window, controller):
@@ -2752,7 +2771,7 @@ class DaqDialog(QDialog):
         self.setWindowTitle(DAQ_TITLE)
         self.sized = False  # the first show fits the window to its contents and the screen
         saved = self._saved_settings()
-        self.quarter_wave = {1: 0.0, 2: 0.0}  # volts per 90° from Calibrate phase step
+        self.frequency_hz = saved.piezo_frequency_hz  # the triangles' last frequency
 
         self.device_box = WheelIgnoringComboBox()
         set_tooltip(self.device_box,
@@ -2777,23 +2796,11 @@ class DaqDialog(QDialog):
                     "USB-6251 BNC, PFI 0–7 have BNC sockets.")
         self.piezo_widgets = {index: self._build_piezo_widgets(index)
                               for index in daq.PIEZOS}
-        # Driver 1 keeps the historic attribute names (piezo_on, ...); driver
-        # 2 gets the same names with a piezo2_ prefix.
-        special = {"step_down": ("step_down", "piezo2_step_down"),
-                   "step_up": ("step_up", "piezo2_step_up"),
-                   "follow_result": ("piezo_follow_result", "piezo2_follow_result"),
-                   "result": ("piezo_result", "piezo2_result")}
+        # Driver 1's widgets are piezo_output, piezo_scale, ...; driver 2's
+        # have a piezo2_ prefix.
         for index in daq.PIEZOS:
             for name, widget in self.piezo_widgets[index].items():
-                attribute = special[name][index - 1] if name in special \
-                    else f"piezo{'2' if index == 2 else ''}_{name}"
-                setattr(self, attribute, widget)
-        self.piezo_camera_box = self._camera_chooser(
-            1, "Which camera's Phase view this driver steps. None follows the "
-               "displayed camera, as it always has.")
-        self.piezo2_camera_box = self._camera_chooser(
-            2, "Which camera's Phase view the second driver steps. Pick another "
-               "camera than Thor 1's to phase-step two cameras at once.")
+                setattr(self, f"piezo{'2' if index == 2 else ''}_{name}", widget)
         generator_row = QHBoxLayout()
         generator_row.addWidget(self.generator_output, 1)
         generator_row.addWidget(self.generator_terminal)
@@ -2803,8 +2810,6 @@ class DaqDialog(QDialog):
         for index in daq.PIEZOS:
             assign_form.addRow(daq.piezo_driver_label(index),
                                self.piezo_widgets[index]["output"])
-        assign_form.addRow("Thor 1 steps camera", self.piezo_camera_box)
-        assign_form.addRow("Thor 2 steps camera", self.piezo2_camera_box)
 
         self.generator_on = QCheckBox("Generator on")
         set_tooltip(self.generator_on,
@@ -2833,20 +2838,55 @@ class DaqDialog(QDialog):
         generator_form.addRow("Safety limit", self.generator_limit)
         generator_form.addRow(self.generator_result)
 
-        self.piezo_groups = [self._build_piezo_group(index) for index in daq.PIEZOS]
+        # The piezos: one switch and one frequency for both drivers.
+        self.piezo_on = QCheckBox("Piezo on")
+        set_tooltip(self.piezo_on, PIEZO_ON_TIP)
+        self.piezo_on.toggled.connect(self._piezo_toggled)
+        self.piezo_frequency = QLabel()
+        set_tooltip(self.piezo_frequency,
+                    "The triangles' frequency. The program works it out from the shared "
+                    "camera frame rate and the phase per frame, and sets it again when "
+                    "the rate moves it by more than the follow threshold.")
+        self.piezo_phase_per_frame = daq_spin(1.0, daq.MAX_PHASE_PER_FRAME_DEG, 1, "°", 10.0)
+        set_tooltip(self.piezo_phase_per_frame,
+                    "How far the reference phase moves from one frame to the next. 180° "
+                    "(half a wavelength of path) gives the strongest Previous-view "
+                    "difference; with Frames back N, use 180° / N.")
+        self.piezo_tolerance = daq_spin(daq.MIN_FOLLOW_TOLERANCE_PCT,
+                                        daq.MAX_FOLLOW_TOLERANCE_PCT, 1, " %", 0.5)
+        set_tooltip(self.piezo_tolerance,
+                    "Follow threshold: the triangles' frequency is set again only when "
+                    "the frame rate moves the frequency it needs by more than this, "
+                    "because every change restarts the triangles. A lower value follows "
+                    "the rate more closely; a higher one restarts them less often.")
+        self.piezo_follow_result = QLabel()
+        self.piezo_follow_result.setWordWrap(True)
+        self.piezo_result = QLabel()
+        self.piezo_result.setWordWrap(True)
+        piezo = QGroupBox("Piezos (Thor 1 and Thor 2)")
+        piezo_form = QFormLayout(piezo)
+        piezo_form.addRow(self.piezo_on)
+        piezo_form.addRow("Triangle", QLabel(f"{daq.PIEZO_FLOOR_V:g}–{daq.PIEZO_TOP_V:g} V "
+                                             "(fixed)"))
+        piezo_form.addRow("Frequency", self.piezo_frequency)
+        piezo_form.addRow("Phase per frame", self.piezo_phase_per_frame)
+        piezo_form.addRow("Follow threshold", self.piezo_tolerance)
+        piezo_form.addRow(self.piezo_follow_result)
+        piezo_form.addRow(self.piezo_result)
+
+        self.piezo_groups = [piezo] + [self._build_piezo_group(index) for index in daq.PIEZOS]
 
         self.problem_label = QLabel()
         self.problem_label.setWordWrap(True)
         self.problem_label.setStyleSheet("color:#c00000;")
         self.state_label = QLabel("Outputs: not connected")
         self.state_label.setWordWrap(True)
-        self.safety_label = QLabel()
-        self.safety_label.setWordWrap(True)
         self.test_label = QLabel()
         self.test_label.setWordWrap(True)
         self.test_label.setTextFormat(Qt.RichText)
-        note = QLabel("Volts are at the DAQ, before your amplifiers. Closing this window "
-                      "leaves the outputs running; they go to 0 V when ESPI live closes.")
+        note = QLabel("Volts are at the DAQ, before your amplifiers; the piezo triangle "
+                      f"never goes above {daq.PIEZO_TOP_V:g} V. Closing this window leaves "
+                      "the outputs running; they go to 0 V when ESPI live closes.")
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
         buttons = QDialogButtonBox()
@@ -2855,7 +2895,7 @@ class DaqDialog(QDialog):
         self.zero_button = buttons.addButton("All outputs to 0 V",
                                              QDialogButtonBox.ActionRole)
         set_tooltip(self.zero_button,
-                    "Stop the generator and set every assigned output to 0 V.")
+                    "Stop the generator and the piezos and set every assigned output to 0 V.")
         self.test_button = buttons.addButton("Test outputs…", QDialogButtonBox.ActionRole)
         set_tooltip(self.test_button,
                     "Self-test: step each analog output to "
@@ -2883,7 +2923,6 @@ class DaqDialog(QDialog):
             body_layout.addWidget(group)
         body_layout.addWidget(self.problem_label)
         body_layout.addWidget(self.state_label)
-        body_layout.addWidget(self.safety_label)
         body_layout.addWidget(self.test_label)
         body_layout.addStretch(1)
         self.scroll = QScrollArea()
@@ -2903,27 +2942,22 @@ class DaqDialog(QDialog):
         self.zero_button.clicked.connect(lambda: self.controller.request("zero"))
         self.wiring = None  # the "Where to plug in" window, built on first use
         self.wiring_button.clicked.connect(self.show_wiring)
-        self.checklist = None  # the safety checklist, while it is open
         self.test_button.clicked.connect(self.run_self_test)
         close.clicked.connect(self.reject)
         self._fill_outputs(daq.DeviceOutputs(daq.SIMULATED_DEVICE))
         self.load(saved)
-        for box in (self.generator_output, self.generator_terminal,
-                    self.piezo_camera_box, self.piezo2_camera_box):
+        for box in (self.generator_output, self.generator_terminal):
             box.currentIndexChanged.connect(self.refresh)
-        for spin in (self.frequency, self.amplitude, self.offset, self.generator_limit):
+        for spin in (self.frequency, self.amplitude, self.offset, self.generator_limit,
+                     self.piezo_phase_per_frame, self.piezo_tolerance):
             spin.valueChanged.connect(self.refresh)
         self.generator_on.toggled.connect(self.refresh)
         for index in daq.PIEZOS:
             w = self.piezo_widgets[index]
-            for box in (w["output"], w["mode"], w["scale"]):
+            for box in (w["output"], w["scale"]):
                 box.currentIndexChanged.connect(self.refresh)
-            for spin in (w["voltage"], w["amplitude"], w["phase"], w["bottom"],
-                         w["top"], w["frequency"], w["step"], w["limit"],
-                         w["phase_per_frame"], w["um_per_v"], w["gain"], w["angle"]):
+            for spin in (w["quarter_wave"], w["um_per_v"], w["gain"], w["angle"]):
                 spin.valueChanged.connect(self.refresh)
-            for check in (w["on"], w["follow"]):
-                check.toggled.connect(self.refresh)
         self.connected(None)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
@@ -2943,108 +2977,32 @@ class DaqDialog(QDialog):
             data = {}
         return daq.DaqSettings.from_dict(data)
 
-    @property
-    def quarter_wave_v(self):
-        """The first driver's volts per 90° from Calibrate phase step.
-
-        Args: None.
-        Returns: Volts, 0.0 when nothing was calibrated.
-        """
-        return self.quarter_wave[1]
-
-    @quarter_wave_v.setter
-    def quarter_wave_v(self, volts):
-        """Record the first driver's volts per 90°.
-
-        Args: volts is the new voltage per 90° step.
-        Returns: None.
-        """
-        self.quarter_wave[1] = volts
-
-    def _camera_chooser(self, index, tip):
-        """Build the camera chooser of one piezo driver.
-
-        Args: index is the driver, 1 or 2; tip is the chooser's tooltip.
-        Returns: A WheelIgnoringComboBox whose data is a channel's profile
-            key, or "" for "follow the displayed camera".
-        """
-        box = WheelIgnoringComboBox()
-        set_tooltip(box, tip)
-        box.currentIndexChanged.connect(self.refresh)
-        return box
-
     def _build_piezo_widgets(self, index):
-        """Build one piezo driver's controls.
+        """Build one piezo driver's controls: its output and its scale.
 
         Args: index is the driver, 1 or 2 (Thor 1 or Thor 2).
-        Returns: A dict from a short name ("output", "on", "mode", "voltage",
-            "amplitude", "phase", "bottom", "top", "frequency", "follow",
-            "phase_per_frame", "scale", "um_per_v", "gain", "angle",
-            "follow_result", "step", "step_down", "step_up", "limit",
-            "result", and for driver 1 also "auto_tune" and "tune_result")
-            to the widget; _build_piezo_group lays it out.
+        Returns: A dict from a short name ("output", "scale", "quarter_wave",
+            "um_per_v", "gain", "angle", "phase_result") to the widget;
+            _build_piezo_group lays out all but the output.
         """
         which = "" if index == 1 else "second "
         w = {}
         w["output"] = box = WheelIgnoringComboBox()
         set_tooltip(box,
                     f"Which analog output drives the {which}reference piezo's "
-                    "amplifier.")
-        w["on"] = check = QCheckBox("Piezo on")
-        set_tooltip(check, "Drive the piezo after Apply. Off holds it at 0 V.")
-        w["mode"] = mode = WheelIgnoringComboBox()
-        for mode_name, text in PIEZO_MODE_TEXT:
-            mode.addItem(text, mode_name)
-        set_tooltip(mode,
-                    "Hold a voltage (step it by hand for phase steps), follow the "
-                    "generator with a sine at the same frequency and a set phase, or "
-                    "sweep a triangle between two voltages at its own frequency (the "
-                    "ramp a function generator would feed the piezo amplifier).")
-        w["voltage"] = daq_spin(daq.PIEZO_FLOOR_V, daq.MAX_VOLTS, 4, " V", 0.01)
-        set_tooltip(w["voltage"],
-                    "The held voltage, or the centre of the sine, at the DAQ.")
-        w["amplitude"] = daq_spin(0.0, daq.MAX_VOLTS, 4, " V", 0.01)
-        set_tooltip(w["amplitude"], "Sine amplitude (peak). Sine mode only.")
-        w["phase"] = daq_spin(-360.0, 360.0, 1, "°", 5.0)
-        set_tooltip(w["phase"],
-                    "Phase of the piezo sine relative to the generator. Sine mode only.")
-        w["bottom"] = daq_spin(daq.PIEZO_FLOOR_V, daq.MAX_VOLTS, 4, " V", 0.01)
-        set_tooltip(w["bottom"],
-                    "The triangle's lowest voltage (its DC offset). At 0 V or above, "
-                    "so the piezo amplifier's input never goes negative. Triangle mode "
-                    "only.")
-        w["top"] = daq_spin(daq.PIEZO_FLOOR_V, daq.MAX_VOLTS, 4, " V", 0.01)
-        set_tooltip(w["top"],
-                    "The triangle's highest voltage, at most the safety limit. "
-                    "Triangle mode only.")
-        w["frequency"] = daq_spin(daq.MIN_TRIANGLE_HZ, daq.MAX_TRIANGLE_HZ, 4,
-                                  " Hz", 0.01)
-        set_tooltip(w["frequency"],
-                    "How many times a second the triangle goes up and down. The device "
-                    "rounds it slightly; the value it produces is shown below. Needs "
-                    "the frequency generator off or on a counter, because both analog "
-                    "outputs share one sample clock. Triangle mode only.")
-        w["follow"] = QCheckBox("Follow the camera's frame rate")
-        set_tooltip(w["follow"],
-                    "Set the triangle's frequency from the rate frames arrive from the "
-                    "camera this driver steps, so the reference phase changes by the "
-                    "same amount (Phase per frame) between successive frames. It is "
-                    "set again whenever the frame rate moves the frequency by more "
-                    f"than {daq.FOLLOW_TOLERANCE:.0%}. Triangle mode only.")
-        w["phase_per_frame"] = daq_spin(1.0, daq.MAX_PHASE_PER_FRAME_DEG, 1, "°", 10.0)
-        set_tooltip(w["phase_per_frame"],
-                    "How far the reference phase moves from one frame to the next. 180° "
-                    "(half a wavelength of path) gives the strongest Previous-view "
-                    "difference; with Frames back N, use 180° / N.")
+                    "amplifier (Off: this driver is not used).")
         w["scale"] = scale = WheelIgnoringComboBox()
         for scale_name, text in PIEZO_SCALE_TEXT:
             scale.addItem(text, scale_name)
         set_tooltip(scale,
-                    "Where the piezo's phase per volt comes from. Calibrated uses the "
-                    "voltage per 90° step that Calibrate phase step measured (the mirror "
-                    "angle and piezo are then included). Manual works it out from the "
-                    "numbers below for the HeNe laser "
-                    f"({daq.HENE_WAVELENGTH_NM:g} nm).")
+                    "Where this piezo's phase per volt comes from, for the triangle's "
+                    "frequency. Manual works it out from the numbers below for the HeNe "
+                    f"laser ({daq.HENE_WAVELENGTH_NM:g} nm). Calibrated uses a measured "
+                    "voltage per 90° phase step.")
+        w["quarter_wave"] = daq_spin(0.0, daq.MAX_VOLTS, 4, " V", 0.001)
+        set_tooltip(w["quarter_wave"],
+                    "Calibrated: the DAQ voltage that moves this piezo's reference phase "
+                    "by 90° (a quarter wave).")
         w["um_per_v"] = daq_spin(0.0001, 10.0, 4, " µm/V", 0.01)
         set_tooltip(w["um_per_v"],
                     "Manual: how far the piezo moves per volt across it. A Thorlabs PE4 "
@@ -3058,48 +3016,12 @@ class DaqDialog(QDialog):
                     "Manual: the angle of incidence of the reference beam on the piezo "
                     "mirror (0° straight on; 45° in the lab's setup). The path changes by "
                     "twice the mirror's travel times the cosine of this angle.")
-        w["follow_result"] = label = QLabel()
-        label.setWordWrap(True)
-        if index == 1:  # auto-tune belongs to the first driver's group only
-            self.auto_tune_button = tune = QPushButton("Auto-tune (experimental)")
-            tune.setCheckable(True)
-            set_tooltip(tune,
-                        "Experimental. Tune the applied triangle's frequency from the "
-                        "camera frames for a 180° step per frame, the steadiest "
-                        "Previous-view image, and keep it there. The piezo first holds "
-                        "still for a few seconds to measure the camera noise. Keep the "
-                        "object still while it tunes. Turning it off keeps the tuned "
-                        "frequency (with Follow on, the computed one returns when the "
-                        "frame rate moves).")
-            tune.toggled.connect(self.window.set_auto_tune)
-            self.piezo_tune_result = label = QLabel()
-            label.setWordWrap(True)
-        w["step"] = daq_spin(0.0001, daq.MAX_VOLTS, 4, " V", 0.01)
-        set_tooltip(w["step"],
-                    "How far one Step press moves the held voltage (for example the "
-                    "voltage of a quarter-wave phase step).")
-        w["step_down"] = down = QPushButton("Step −")
-        set_tooltip(down, "Lower the held voltage by one step and apply it.")
-        w["step_up"] = up = QPushButton("Step +")
-        set_tooltip(up, "Raise the held voltage by one step and apply it.")
-        down.clicked.connect(lambda: self.step(-1, index))
-        up.clicked.connect(lambda: self.step(1, index))
-        row = QHBoxLayout()
-        row.addWidget(w["step"], 1)
-        row.addWidget(down)
-        row.addWidget(up)
-        w["step_row"] = row
-        w["limit"] = daq_spin(0.01, daq.MAX_VOLTS, 2, " V", 0.1)
-        set_tooltip(w["limit"],
-                    "Safety limit: the piezo driver stays between 0 V and this many "
-                    "volts. Set it to the piezo amplifier's largest safe input (10 V "
-                    "for the Thorlabs MDT694A's EXT INPUT).")
-        w["result"] = label = QLabel()
+        w["phase_result"] = label = QLabel()
         label.setWordWrap(True)
         return w
 
     def _build_piezo_group(self, index):
-        """Lay one piezo driver's controls out in a titled group.
+        """Lay one piezo driver's scale out in a titled group.
 
         Args: index is the driver, 1 or 2, naming the widgets built by
             _build_piezo_widgets.
@@ -3108,27 +3030,12 @@ class DaqDialog(QDialog):
         w = self.piezo_widgets[index]
         group = QGroupBox(daq.piezo_driver_label(index))
         form = QFormLayout(group)
-        form.addRow(w["on"])
-        form.addRow("Mode", w["mode"])
-        form.addRow("Voltage", w["voltage"])
-        form.addRow("Amplitude", w["amplitude"])
-        form.addRow("Phase", w["phase"])
-        form.addRow("Bottom", w["bottom"])
-        form.addRow("Top", w["top"])
-        form.addRow("Frequency", w["frequency"])
-        form.addRow(w["follow"])
-        form.addRow("Phase per frame", w["phase_per_frame"])
         form.addRow("Piezo scale", w["scale"])
+        form.addRow("Volts per 90°", w["quarter_wave"])
         form.addRow("Piezo travel", w["um_per_v"])
         form.addRow("Amplifier gain", w["gain"])
         form.addRow("Mirror angle", w["angle"])
-        form.addRow(w["follow_result"])
-        if index == 1:
-            form.addRow(self.auto_tune_button)
-            form.addRow(self.piezo_tune_result)
-        form.addRow("Step", w["step_row"])
-        form.addRow("Safety limit", w["limit"])
-        form.addRow(w["result"])
+        form.addRow(w["phase_result"])
         return group
 
     def showEvent(self, event):
@@ -3224,7 +3131,7 @@ class DaqDialog(QDialog):
             box.blockSignals(False)
 
     def load(self, settings):
-        """Show settings in the form.
+        """Show settings in the form, without switching anything.
 
         Args: settings is daq.DaqSettings.
         Returns: None.
@@ -3232,53 +3139,39 @@ class DaqDialog(QDialog):
         s = settings
         self._set_combo(self.generator_output, s.generator_output)
         self._set_combo(self.generator_terminal, s.generator_terminal)
-        self._set_combo(self.piezo_camera_box, s.piezo_camera)
-        self._set_combo(self.piezo2_camera_box, s.piezo2_camera)
         self.generator_on.setChecked(s.generator_on)
         self.frequency.setValue(s.generator_frequency_hz)
         self.amplitude.setValue(s.generator_amplitude_v)
         self.offset.setValue(s.generator_offset_v)
         self.generator_limit.setValue(s.generator_limit_v)
+        self.piezo_on.blockSignals(True)
+        self.piezo_on.setChecked(s.piezo_on)
+        self.piezo_on.blockSignals(False)
+        self.frequency_hz = s.piezo_frequency_hz
+        self.piezo_phase_per_frame.setValue(s.piezo_phase_per_frame_deg)
+        self.piezo_tolerance.setValue(s.piezo_follow_tolerance_pct)
         for index in daq.PIEZOS:
             w = self.piezo_widgets[index]
             self._set_combo(w["output"], daq.pget(s, index, "output"))
-            self._set_combo(w["mode"], daq.pget(s, index, "mode"))
-            w["on"].setChecked(daq.pget(s, index, "on"))
-            w["voltage"].setValue(daq.pget(s, index, "voltage_v"))
-            w["amplitude"].setValue(daq.pget(s, index, "amplitude_v"))
-            w["phase"].setValue(daq.pget(s, index, "phase_deg"))
-            w["bottom"].setValue(daq.pget(s, index, "bottom_v"))
-            w["top"].setValue(daq.pget(s, index, "top_v"))
-            w["frequency"].setValue(daq.pget(s, index, "frequency_hz"))
-            w["step"].setValue(daq.pget(s, index, "step_v"))
-            w["limit"].setValue(daq.pget(s, index, "limit_v"))
-            w["follow"].setChecked(daq.pget(s, index, "follow_fps"))
-            w["phase_per_frame"].setValue(daq.pget(s, index, "phase_per_frame_deg"))
             self._set_combo(w["scale"], daq.pget(s, index, "scale"))
+            w["quarter_wave"].setValue(daq.pget(s, index, "quarter_wave_v"))
             w["um_per_v"].setValue(daq.pget(s, index, "um_per_v"))
             w["gain"].setValue(daq.pget(s, index, "gain"))
             w["angle"].setValue(daq.pget(s, index, "angle_deg"))
-            self.quarter_wave[index] = daq.pget(s, index, "quarter_wave_v")
         self.wanted_device = s.device
 
     def settings(self):
-        """Read the form.
-
-        With a driver's Follow the camera's frame rate on, its triangle's
-        frequency is the one its camera's frame rate needs, once measured
-        and within the triangle's range; otherwise the typed one.
+        """Read the form, with the triangles' frequency the frame rate needs.
 
         Args: None.
-        Returns: daq.DaqSettings.
+        Returns: daq.DaqSettings: the typed settings, their piezo frequency
+            the one follow_frequency gives for the shared frame rate (once
+            known and within the triangle's range), else the last one.
         """
         typed = self._typed_settings()
-        for index in daq.PIEZOS:
-            if not daq.pget(typed, index, "follow_fps"):
-                continue
-            fps = self.window.received_fps_for(daq.pget(typed, index, "camera"))
-            frequency, _ = daq.follow_frequency(typed, fps, index)
-            if frequency is not None and daq.MIN_TRIANGLE_HZ <= frequency <= daq.MAX_TRIANGLE_HZ:
-                typed = daq.pset(typed, index, frequency_hz=frequency)
+        frequency, _ = daq.follow_frequency(typed, self.window.piezo_fps())
+        if frequency is not None and daq.MIN_TRIANGLE_HZ <= frequency <= daq.MAX_TRIANGLE_HZ:
+            typed = replace(typed, piezo_frequency_hz=frequency)
         return typed
 
     def _typed_settings(self):
@@ -3295,40 +3188,29 @@ class DaqDialog(QDialog):
             generator_frequency_hz=self.frequency.value(),
             generator_amplitude_v=self.amplitude.value(),
             generator_offset_v=self.offset.value(),
-            generator_limit_v=self.generator_limit.value())
+            generator_limit_v=self.generator_limit.value(),
+            piezo_on=self.piezo_on.isChecked(),
+            piezo_frequency_hz=self.frequency_hz,
+            piezo_phase_per_frame_deg=self.piezo_phase_per_frame.value(),
+            piezo_follow_tolerance_pct=self.piezo_tolerance.value())
         for index in daq.PIEZOS:
             w = self.piezo_widgets[index]
             values.update({
                 daq.pfield(index, "output"): w["output"].currentData() or daq.OFF,
-                daq.pfield(index, "on"): w["on"].isChecked(),
-                daq.pfield(index, "mode"): w["mode"].currentData(),
-                daq.pfield(index, "voltage_v"): w["voltage"].value(),
-                daq.pfield(index, "amplitude_v"): w["amplitude"].value(),
-                daq.pfield(index, "phase_deg"): w["phase"].value(),
-                daq.pfield(index, "bottom_v"): w["bottom"].value(),
-                daq.pfield(index, "top_v"): w["top"].value(),
-                daq.pfield(index, "frequency_hz"): w["frequency"].value(),
-                daq.pfield(index, "step_v"): w["step"].value(),
-                daq.pfield(index, "limit_v"): w["limit"].value(),
-                daq.pfield(index, "follow_fps"): w["follow"].isChecked(),
-                daq.pfield(index, "phase_per_frame_deg"): w["phase_per_frame"].value(),
                 daq.pfield(index, "scale"): w["scale"].currentData(),
-                daq.pfield(index, "quarter_wave_v"): self.quarter_wave[index],
+                daq.pfield(index, "quarter_wave_v"): w["quarter_wave"].value(),
                 daq.pfield(index, "um_per_v"): w["um_per_v"].value(),
                 daq.pfield(index, "gain"): w["gain"].value(),
-                daq.pfield(index, "angle_deg"): w["angle"].value(),
-                daq.pfield(index, "camera"): self._camera_choice(index)})
+                daq.pfield(index, "angle_deg"): w["angle"].value()})
         return daq.DaqSettings(**values)
 
-    def _camera_choice(self, index):
-        """The camera one driver steps, as its profile key.
+    def _piezo_toggled(self, on):
+        """Switch the piezos as the main window's Piezo on box does.
 
-        Args: index is the driver, 1 or 2.
-        Returns: The chosen channel's profile key, or "" to follow the
-            displayed camera.
+        Args: on is the box's state.
+        Returns: None.
         """
-        box = self.piezo_camera_box if index == 1 else self.piezo2_camera_box
-        return box.currentData() or ""
+        self.window.set_piezo(on, self.settings())
 
     def refresh(self, *_):
         """Enable the controls that apply, and preview or explain the result.
@@ -3346,86 +3228,47 @@ class DaqDialog(QDialog):
         has_generator = s.generator_output != daq.OFF
         for widget in (self.generator_on, self.frequency, self.generator_limit):
             widget.setEnabled(has_generator)
+        drivers = daq.assigned_drivers(s)
+        self.piezo_on.setEnabled(bool(drivers))
+        fps = self.window.piezo_fps()
         for index in daq.PIEZOS:
-            self._refresh_piezo(s, index, outputs)
-        self._refresh_camera_choosers()
+            self._refresh_piezo(s, index, fps)
         found = daq.problems(s, outputs)
         self.problem_label.setText("\n".join(found))
-        self.piezo_widgets[1]["follow_result"].setText(
-            "" if found else self._follow_text(s, 1))
-        self.piezo_widgets[2]["follow_result"].setText(
-            "" if found else self._follow_text(s, 2))
-        fit_label(self.piezo_widgets[1]["follow_result"])
-        fit_label(self.piezo_widgets[2]["follow_result"])
-        self.show_auto_tune()
+        self.piezo_frequency.setText(f"{s.piezo_frequency_hz:.4g} Hz")
+        self.piezo_follow_result.setText(daq.follow_text(s, fps) if drivers else
+                                         "Assign Thor 1 or Thor 2 to an analog output.")
+        fit_label(self.piezo_follow_result)
         self.apply_button.setEnabled(self.outputs is not None and not found)
         self.test_button.setEnabled(self.outputs is not None)
-        self.safety_label.setText(self._safety_text(s))
         self.generator_result.setText(self._preview(s, outputs, found))
-        for index in daq.PIEZOS:
-            self.piezo_widgets[index]["result"].setText(
-                self._piezo_preview(s, index, outputs, found))
+        self.piezo_result.setText(self._piezo_preview(s, outputs, found))
+        fit_label(self.piezo_result)
         if self.wiring is not None:
             self.wiring.show_settings(s, self.outputs and self.outputs.device)
 
-    def _refresh_piezo(self, s, index, outputs):
-        """Enable one piezo driver's controls and show its follow frequency.
+    def _refresh_piezo(self, s, index, fps):
+        """Enable one piezo driver's scale and show its phase per frame.
 
         Args: s is the form's daq.DaqSettings; index is the driver, 1 or 2;
-            outputs is the connected device's daq.DeviceOutputs (the
-            simulated one when nothing is connected).
+            fps is the shared frame rate.
         Returns: None.
         """
         w = self.piezo_widgets[index]
-        has_piezo = daq.pget(s, index, "output") != daq.OFF
-        sine_piezo = has_piezo and daq.pget(s, index, "mode") == daq.SINE
-        triangle_piezo = has_piezo and daq.pget(s, index, "mode") == daq.TRIANGLE
-        for widget in (w["on"], w["mode"], w["limit"]):
-            widget.setEnabled(has_piezo)
-        w["voltage"].setEnabled(has_piezo and not triangle_piezo)
-        for widget in (w["amplitude"], w["phase"]):
-            widget.setEnabled(sine_piezo)
-        for widget in (w["bottom"], w["top"], w["follow"]):
-            widget.setEnabled(triangle_piezo)
-        following = triangle_piezo and daq.pget(s, index, "follow_fps")
-        w["frequency"].setEnabled(triangle_piezo and not following)
-        for widget in (w["phase_per_frame"], w["scale"]):
-            widget.setEnabled(following)
+        has_piezo = daq.piezo_assigned(s, index)
+        manual = daq.pget(s, index, "scale") == daq.MANUAL
+        w["scale"].setEnabled(has_piezo)
+        w["quarter_wave"].setEnabled(has_piezo and not manual)
         for widget in (w["um_per_v"], w["gain"], w["angle"]):
-            widget.setEnabled(following and daq.pget(s, index, "scale") == daq.MANUAL)
-        if following:
-            w["frequency"].blockSignals(True)
-            w["frequency"].setValue(daq.pget(s, index, "frequency_hz"))
-            w["frequency"].blockSignals(False)
-        for widget in (w["step"], w["step_down"], w["step_up"]):
-            widget.setEnabled(has_piezo and daq.pget(s, index, "mode") == daq.HOLD)
-
-    def _refresh_camera_choosers(self):
-        """Fill the camera choosers from the window's channels and keep them apart.
-
-        Each driver may step any open camera, but both drivers cannot step
-        the same one: choosing a camera for one driver drops it from the
-        other's list.
-
-        Args: None.
-        Returns: None.
-        """
-        choices = [("", "Follow the displayed camera")]
-        choices += [(channel.profile_key, channel.label)
-                    for channel in self.window.channels if channel.supported]
-        chosen = {index: self._camera_choice(index) for index in daq.PIEZOS}
-        for index in daq.PIEZOS:
-            box = self.piezo_camera_box if index == 1 else self.piezo2_camera_box
-            other = 2 if index == 1 else 1
-            box.blockSignals(True)
-            box.clear()
-            for key, label in choices:
-                if key and key == chosen[other]:
-                    continue  # one camera per driver
-                box.addItem(label, key)
-            if not self._set_combo(box, chosen[index]):
-                box.setCurrentIndex(0)
-            box.blockSignals(False)
+            widget.setEnabled(has_piezo and manual)
+        text = ""
+        if has_piezo:
+            degrees = daq.phase_per_frame(s, fps, index)
+            text = (f"{degrees:.0f}° per frame at {s.piezo_frequency_hz:.4g} Hz and "
+                    f"{fps:.1f} fps." if degrees is not None else
+                    daq.phase_per_volt(s, index)[1] or "Waiting for the frame rate.")
+        w["phase_result"].setText(text)
+        fit_label(w["phase_result"])
 
     def show_wiring(self):
         """Open the "Where to plug in" window for the settings in the form.
@@ -3462,84 +3305,35 @@ class DaqDialog(QDialog):
         return (f"Produces {actual:.6g} Hz: {samples} samples per cycle at "
                 f"{rate:,.0f} samples/s.")
 
-    def _follow_text(self, settings, index):
-        """Say what frequency a triangle follows, and the scale behind it.
-
-        Args: settings is the form's daq.DaqSettings; index is the piezo
-            driver, 1 or 2.
-        Returns: One line of text ("" when that triangle does not follow the
-            frame rate, and the calibration on record otherwise).
-        """
-        s = settings
-        if not daq.piezo_assigned(s, index) or daq.pget(s, index, "mode") != daq.TRIANGLE:
-            return ""
-        if not daq.pget(s, index, "follow_fps"):
-            return ""
-        fps = self.window.received_fps_for(daq.pget(s, index, "camera"))
-        return daq.follow_text(s, fps, index)
-
-    def show_auto_tune(self):
-        """Show whether auto-tune runs and what it is doing.
-
-        Args: None.
-        Returns: None.
-        """
-        tune = self.auto_tune_button
-        tuning = self.window.piezo_tuner is not None
-        tune.setEnabled(tuning or (
-            self.outputs is not None and self.piezo_widgets[1]["output"].currentData()
-            != daq.OFF and self.piezo_widgets[1]["mode"].currentData() == daq.TRIANGLE))
-        tune.blockSignals(True)
-        tune.setChecked(tuning)
-        tune.blockSignals(False)
-        self.piezo_tune_result.setText(self.window.tune_text())
-        fit_label(self.piezo_tune_result)
-
-    def follow_frame_rate(self):
-        """Show the frequency the newest frame rates need, while following them.
-
-        Args: None.
-        Returns: None.
-        """
-        for index in daq.PIEZOS:
-            w = self.piezo_widgets[index]
-            if w["follow"].isChecked() and w["follow"].isEnabled():
-                self.refresh()
-                return
-
-    def set_quarter_wave(self, volts, index=1):
-        """Take a new Calibrate phase step result for the Calibrated scale.
-
-        Args: volts is the DAQ voltage per 90° step; index is the driver it
-            was measured on, 1 or 2.
-        Returns: None.
-        """
-        self.quarter_wave[index] = volts
-        self.piezo_widgets[index]["step"].setValue(volts)
-        self.refresh()
-
     @staticmethod
-    def _piezo_preview(settings, index, outputs, found):
-        """Say what a piezo triangle will produce once applied.
+    def _piezo_preview(settings, outputs, found):
+        """Say what the piezo triangles produce while Piezo on is ticked.
 
-        Args: settings is daq.DaqSettings; index is the driver, 1 or 2;
-            outputs the device's outputs; found is the list of problems.
-        Returns: One line of text ("" outside triangle mode or with problems).
+        Args: settings is daq.DaqSettings; outputs the device's outputs;
+            found is the list of problems.
+        Returns: One line of text ("" with problems or no driver assigned).
         """
         s = settings
-        if found or not daq.piezo_assigned(s, index) \
-                or daq.pget(s, index, "mode") != daq.TRIANGLE:
+        drivers = daq.assigned_drivers(s)
+        if found or not drivers:
             return ""
         channels = len({s.generator_output,
-                        *[daq.pget(s, i, "output") for i in daq.PIEZOS]}
+                        *[daq.pget(s, index, "output") for index in drivers]}
                        & set(outputs.analog))
-        rate, samples, actual = daq.choose_timing(
-            daq.pget(s, index, "frequency_hz"), channels)
-        which = "" if index == 1 else "second "
-        return (f"Produces a {which}{actual:.6g} Hz triangle from "
-                f"{daq.pget(s, index, 'bottom_v'):g} V to "
-                f"{daq.pget(s, index, 'top_v'):g} V: {samples} samples per cycle at "
-                f"{rate:,.0f} samples/s.")
+        rate, samples, actual = daq.choose_timing(s.piezo_frequency_hz, channels)
+        where = " and ".join(f"Thor {index}" for index in drivers)
+        return (f"{where}: a {actual:.6g} Hz triangle from {daq.PIEZO_FLOOR_V:g} V to "
+                f"{daq.PIEZO_TOP_V:g} V, {samples} samples per cycle at {rate:,.0f} "
+                "samples/s" + ("." if s.piezo_on else ", while Piezo on is ticked."))
+
+    def follow_frame_rate(self):
+        """Show the frequency the newest frame rate needs.
+
+        Args: None.
+        Returns: None.
+        """
+        if self.isVisible():
+            self.refresh()
 
     def _connect_selected(self, *_):
         """Connect to the device chosen in the list.
@@ -3560,63 +3354,10 @@ class DaqDialog(QDialog):
         Args: None.
         Returns: None.
         """
-        if self.window.piezo_tuner is not None:  # new settings replace what it tunes
-            self.window.set_auto_tune(False, "new settings were applied")
         settings = self.settings()
-        QSettings("ESPI", "espi_live").setValue(DAQ_SETTINGS_KEY,
-                                                json.dumps(settings.to_dict()))
-        if daq.drives(settings) and not self.controller.is_armed(settings):
-            self._ask_checklist(settings)
-            return
-        self._send(settings)
-
-    def _send(self, settings):
-        """Send settings to the device.
-
-        Args: settings is daq.DaqSettings.
-        Returns: None.
-        """
+        self.window.save_daq_settings(settings)
         self.state_label.setText("Outputs: applying…")
         self.controller.request("apply", settings=settings)
-
-    def _ask_checklist(self, settings):
-        """Show the safety checklist; once it is ticked off, apply the settings.
-
-        Args: settings is the daq.DaqSettings waiting to be applied.
-        Returns: None.
-        """
-        if self.checklist is not None:
-            self.checklist.close()
-        self.checklist = DaqChecklistDialog(self, settings)
-        self.checklist.accepted.connect(lambda: self._checklist_done(settings))
-        self.checklist.open()
-
-    def _checklist_done(self, settings):
-        """Record the ticked checklist with the controller and apply.
-
-        Args: settings is the daq.DaqSettings the checklist was shown for.
-        Returns: None.
-        """
-        self.controller.arm(settings)
-        self.window.log.write("NI DAQ: safety checklist ticked off for "
-                              f"{self.outputs.device.label if self.outputs else 'the device'}.")
-        self.refresh()
-        self._send(settings)
-
-    def _safety_text(self, settings):
-        """Say where the safety checklist stands for the connected device.
-
-        Args: settings is the form's daq.DaqSettings.
-        Returns: One line ("" with no device or the simulated one).
-        """
-        if self.outputs is None or self.outputs.device.simulated:
-            return ""
-        if daq.drives(settings) and self.controller.is_armed(settings) or (
-                not daq.drives(settings) and self.controller.checklist_done()):
-            return "Safety checklist: ticked off for what is switched on."
-        return ("Safety checklist: shown before a drive signal to this device, for the "
-                "outputs switched on (once per connection, and again for an output "
-                "switched on or reassigned later).")
 
     def run_self_test(self):
         """Ask for the amplifiers to be off, then run the output self-test.
@@ -3635,17 +3376,6 @@ class DaqDialog(QDialog):
         self._switch_off()
         self.test_label.setText("Testing outputs…")
         self.controller.request("self_test")
-
-    def step(self, direction, index=1):
-        """Move a held piezo voltage by one step, and apply it if the piezo is on.
-
-        Args: direction is +1 or -1; index is the driver to step, 1 or 2.
-        Returns: None.
-        """
-        w = self.piezo_widgets[index]
-        w["voltage"].setValue(w["voltage"].value() + direction * w["step"].value())
-        if w["on"].isChecked() and self.apply_button.isEnabled():
-            self.apply()
 
     def connected(self, outputs):
         """Show the connected device (or none).
@@ -3678,8 +3408,7 @@ class DaqDialog(QDialog):
         """Handle what the controller has reported.
 
         The window drains the controller's events (it also follows the
-        drive for the demo cameras and the piezo for the Phase view) and
-        passes each one to handle().
+        drive for the demo cameras) and passes each one to handle().
 
         Args: drive_only is True to keep a device list, which would connect to
             a device, for when the window is shown (the window does this by
@@ -3705,8 +3434,9 @@ class DaqDialog(QDialog):
             self.state_label.setText(prefix + payload.summary)
             applied = self.controller.status()["settings"]
             if applied is not None and applied.to_dict() != self.settings().to_dict():
-                # The settings came from somewhere else (the control server, the
-                # frame-rate follower, auto-tune): show them, as if typed here.
+                # The settings came from somewhere else (the main window's Piezo
+                # on box, the control server, the frame-rate follower): show
+                # them, as if typed here.
                 self.load(applied)
                 self.refresh()
         elif kind == "rejected":
@@ -3737,14 +3467,15 @@ class DaqDialog(QDialog):
             self.state_label.setText("Outputs: stopped after an error.")
 
     def _switch_off(self):
-        """Untick every On box, to match outputs at 0 V.
+        """Untick the On boxes, to match outputs at 0 V (nothing is sent).
 
         Args: None.
         Returns: None.
         """
         self.generator_on.setChecked(False)
-        for index in daq.PIEZOS:
-            self.piezo_widgets[index]["on"].setChecked(False)
+        self.piezo_on.blockSignals(True)
+        self.piezo_on.setChecked(False)
+        self.piezo_on.blockSignals(False)
 
     def _show_devices(self, devices, reason):
         """List the devices found (plus the simulated one) and connect.
@@ -4040,87 +3771,6 @@ class DaqPanelView(QWidget):
                              label)
             if mark:
                 self._draw_badge(painter, QPointF(848, y), mark)
-
-
-class CheckLabel(QLabel):
-    """A wrapping label that ticks its checkbox when clicked, as a checkbox's own text does."""
-
-    def __init__(self, text, box):
-        """Show text beside a checkbox.
-
-        Args: text is the sentence; box is the QCheckBox it belongs to.
-        Returns: None.
-        """
-        super().__init__(text)
-        self.box = box
-        self.setWordWrap(True)
-        self.setBuddy(box)
-
-    def mouseReleaseEvent(self, event):
-        """Toggle the checkbox on a click.
-
-        Args: event is the Qt mouse event.
-        Returns: None.
-        """
-        self.box.toggle()
-        super().mouseReleaseEvent(event)
-
-
-class DaqChecklistDialog(QDialog):
-    """The safety checklist the user ticks off before drive signals reach a real device.
-
-    "Allow drive signals" stays disabled until every box is ticked. It is
-    shown once per connection, and again when the outputs are reassigned.
-    """
-
-    def __init__(self, parent, settings):
-        """List the checks for these settings' output assignment.
-
-        Args: parent is the DaqDialog; settings is the daq.DaqSettings about
-            to be applied.
-        Returns: None.
-        """
-        super().__init__(parent)
-        self.settings = settings  # what Allow arms and applies (the control server reads it)
-        self.setWindowTitle("Before the DAQ drives anything")
-        self.resize(ui_scale.px(520), ui_scale.px(380))
-        intro = QLabel("Tick off each check for the outputs you are switching on. Until "
-                       "you do, ESPI live sends no drive signal to this device; this is "
-                       "asked once per connection, and again for an output switched on or "
-                       "reassigned later.")
-        intro.setWordWrap(True)
-        self.boxes, self.labels = [], []
-        layout = QVBoxLayout(self)
-        layout.addWidget(intro)
-        for text in daq.checklist_items(settings):  # long sentences wrap beside each box
-            box = QCheckBox()
-            box.toggled.connect(self._update)
-            label = CheckLabel(text, box)
-            row = QHBoxLayout()
-            row.addWidget(box, 0, Qt.AlignTop)
-            row.addWidget(label, 1)
-            layout.addLayout(row)
-            self.boxes.append(box)
-            self.labels.append(label)
-        layout.addStretch(1)
-        buttons = QDialogButtonBox()
-        self.allow_button = buttons.addButton("Allow drive signals",
-                                              QDialogButtonBox.AcceptRole)
-        cancel = buttons.addButton(QDialogButtonBox.Cancel)
-        for button in buttons.buttons():
-            button.setAutoDefault(False)
-        buttons.accepted.connect(self.accept)
-        cancel.clicked.connect(self.reject)
-        layout.addWidget(buttons)
-        self._update()
-
-    def _update(self, *_):
-        """Enable "Allow drive signals" once every box is ticked.
-
-        Args: _ is the toggled state (ignored).
-        Returns: None.
-        """
-        self.allow_button.setEnabled(all(box.isChecked() for box in self.boxes))
 
 
 class DaqWiringDialog(QDialog):
@@ -4617,8 +4267,10 @@ class StartupCameraDialog(QDialog):
         self.rows = []  # (channel, fps spin, resolution combo or None, size, rate label)
         layout = QVBoxLayout(self)
         intro = QLabel(
-            "Choose each camera's frame rate and resolution before acquisition "
-            "starts. Cameras on the same USB 3 controller share about "
+            "Choose the frame rate and each camera's resolution before acquisition "
+            "starts. FLIR cameras share one frame rate (the piezos follow it), and "
+            "Match rate sets it to what processing keeps up with right after they "
+            "start. Cameras on the same USB 3 controller share about "
             f"{camera_models.USB3_CONTROLLER_MB_S:g} MB/s; a lower rate or a binned "
             "resolution keeps two cameras from dropping frames. Binning keeps the "
             "whole field of view at fewer pixels. Exposure and gain stay adjustable "
@@ -4660,6 +4312,11 @@ class StartupCameraDialog(QDialog):
             grid.addWidget(rate, row, 3)
             self.rows.append((channel, fps, resolution, size, rate))
         layout.addLayout(grid)
+        # FLIR cameras run at one shared rate: changing one row changes them all.
+        self.linked = [fps for channel, fps, *_ in self.rows
+                       if channel.info.kind == "spinnaker"]
+        for spin in self.linked:
+            spin.valueChanged.connect(lambda value, source=spin: self._link_rates(value, source))
         self.total = QLabel()
         self.total.setWordWrap(True)
         layout.addWidget(self.total)
@@ -4667,6 +4324,19 @@ class StartupCameraDialog(QDialog):
         buttons.button(QDialogButtonBox.Ok).setText("Start cameras")
         buttons.accepted.connect(self.accept)
         layout.addWidget(buttons)
+        self.update_total()
+
+    def _link_rates(self, value, source):
+        """Give every FLIR row the rate typed in one of them.
+
+        Args: value is the new rate; source is the spin box that changed.
+        Returns: None.
+        """
+        for spin in self.linked:
+            if spin is not source and spin.value() != value:
+                spin.blockSignals(True)
+                spin.setValue(value)
+                spin.blockSignals(False)
         self.update_total()
 
     @staticmethod
@@ -4930,7 +4600,13 @@ class ControlBackend:
             raise control.ControlError(
                 f"{channel.label} is not processing; run command "
                 "processing_on first", 409)
-        engine.update_settings(**self._clamp(channel, changes))
+        changes = self._clamp(channel, changes)
+        if "fps" in changes and self.caller.call(lambda: self.window._is_synced(channel)):
+            # FLIR and dummy-mode cameras share one rate: set it for all of them.
+            fps = changes.pop("fps")
+            self.caller.call(lambda: self.window.set_shared_fps(fps))
+        if changes:
+            engine.update_settings(**changes)
         self.caller.call_async(lambda: self.window._control_sync(channel))
         return asdict(engine.settings())
 
@@ -5020,85 +4696,6 @@ class ControlBackend:
         Returns: A list of lines (oldest first), possibly empty.
         """
         return control.tail(getattr(self.window.log, "path", None), lines)
-class StreamWindow(QWidget):
-    """A second window showing one camera's live stream, beside the main one.
-
-    It draws the channel's newest processed frame on its own timer; the main
-    window's controls and status bar stay untouched. Closing it only closes
-    the window.
-    """
-
-    POLL_MS = 33  # about one frame at 30 fps
-
-    def __init__(self, main):
-        """Build the window and start polling.
-
-        Args: main is the MainWindow that opened it (for the log, the GL or
-            CPU view choice and to be told when this window closes).
-        Returns: None.
-        """
-        super().__init__(None)  # its own top-level window, not a dialog
-        self.main = main
-        self.channel = None
-        self.sequence = None
-        self.setWindowTitle("Second stream")
-        self.resize(ui_scale.px(480), ui_scale.px(360))
-        self.caption = QLabel()
-        self.caption.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.caption.setStyleSheet("color:white;background:rgba(0,0,0,55%);"
-                                   f"padding:2px 8px;border-radius:3px;"
-                                   f"font-size:{ui_scale.px(11)}px;")
-        self.caption.setVisible(False)
-        self.view = GLImageView() if main.using_gl else CpuImageView()
-        layout = QGridLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self.view, 0, 0)
-        layout.addWidget(self.caption, 0, 0, Qt.AlignTop | Qt.AlignLeft)
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.poll)
-        self.timer.start(self.POLL_MS)
-
-    def set_channel(self, channel):
-        """Show another camera's stream.
-
-        Args: channel is a Channel with a running engine, or None to show
-            nothing.
-        Returns: None.
-        """
-        if channel is self.channel:
-            return
-        self.channel = channel
-        self.sequence = None
-        self.view.clear()
-        label = f"{channel.label} (second stream)" if channel is not None \
-            else "Second stream"
-        self.setWindowTitle(label)
-        self.caption.setText(channel.label if channel is not None else "")
-        self.caption.setVisible(channel is not None)
-
-    def poll(self):
-        """Draw the channel's newest frame.
-
-        Args: None.
-        Returns: None.
-        """
-        packet = self.channel.engine.latest_packet() \
-            if self.channel is not None and self.channel.engine is not None else None
-        if packet is None or packet.sequence == self.sequence:
-            return
-        self.sequence = packet.sequence
-        table = display_rgb_table(packet.gamma)
-        self.view.show_packet(packet, table, round(packet.gamma, 4))
-
-    def closeEvent(self, event):
-        """Tell the main window this window is gone.
-
-        Args: event is the Qt close event.
-        Returns: None.
-        """
-        self.main.stream_window = None
-        super().closeEvent(event)
 
     # ----- NI DAQ ------------------------------------------------------------
 
@@ -5170,13 +4767,14 @@ class StreamWindow(QWidget):
 
         Args: None.
         Returns: A dict: the device, its state, the settings last applied,
-            the saved ones, the checklist, the wiring and auto-tune.
+            the saved ones, the problems, the wiring and the piezos.
         """
         controller, state, saved = self._daq_state()
         device = state["device"]
         base = self._daq_base(state, saved)
-        tuning, note = self.caller.call(
-            lambda: (self.window.piezo_tuner is not None, self.window.tune_text()))
+        piezo_on, text, fps = self.caller.call(
+            lambda: (self.window.piezo_on(), self.window.piezo_text(),
+                     self.window.piezo_fps()))
         return {
             "connected": device is not None,
             "device": self._daq_device_dict(device) if device is not None else None,
@@ -5185,12 +4783,12 @@ class StreamWindow(QWidget):
             "settings": state["settings"].to_dict() if state["settings"] is not None
             else None,
             "saved": saved.to_dict(),
-            "checklist_done": controller.checklist_done(),
-            "checklist_pending": self.caller.call(
-                lambda: self.window._control_daq_pending_checklist() is not None),
             "problems": daq.problems(base),
             "wiring": [self._daq_connection(item) for item in daq.wiring(base)],
-            "tuning": {"on": tuning, "note": note},
+            "piezo": {"on": piezo_on, "text": text, "fps": fps,
+                      "frequency_hz": base.piezo_frequency_hz,
+                      "follow": daq.follow_text(base, fps),
+                      "floor_v": daq.PIEZO_FLOOR_V, "top_v": daq.PIEZO_TOP_V},
         }
 
     def daq_summary(self):
@@ -5200,32 +4798,28 @@ class StreamWindow(QWidget):
         Returns: A small dict, or {"connected": False} when no device is
             connected.
         """
-        controller, state, _ = self._daq_state()
+        _, state, _ = self._daq_state()
         device = state["device"]
         return {"connected": device is not None,
                 "device": device.label if device is not None else None,
                 "active": state["active"], "summary": state["summary"],
-                "checklist_done": controller.checklist_done()}
+                "piezo_on": self.caller.call(self.window.piezo_on)}
 
     def daq_action(self, action, **arguments):
         """Run one DAQ action for POST /daq.
 
         Args: action is a control.DAQ_ACTIONS key; arguments are its
-            coerced values (device, settings, volts, camera_index, on).
+            coerced values (device, settings, on).
         Returns: The action's result dict. Raises ControlError when the
             action cannot be carried out.
         """
         runners = {"scan": self._daq_scan, "connect": self._daq_connect,
                    "apply": self._daq_apply, "zero": self._daq_zero,
-                   "self_test": self._daq_self_test, "step": self._daq_step,
-                   "attach": self._daq_attach, "detach": self._daq_detach,
-                   "checklist": self._daq_checklist, "approve": self._daq_approve,
-                   "tune": self._daq_tune}
+                   "self_test": self._daq_self_test, "piezo": self._daq_piezo}
         # POST /daq names the arguments as DAQ_ACTIONS does; the runners keep
-        # their own parameter names for these three.
+        # their own parameter names for these two.
         renames = {"connect": {"device": "name"},
-                   "apply": {"settings": "changes"},
-                   "checklist": {"settings": "changes"}}.get(action, {})
+                   "apply": {"settings": "changes"}}.get(action, {})
         return runners[action](**{renames.get(key, key): value
                                   for key, value in arguments.items()})
 
@@ -5233,7 +4827,7 @@ class StreamWindow(QWidget):
         """Run one DAQ event's window side effects from the control server.
 
         Runs each part on the GUI thread, exactly as poll_daq would: the
-        window follows the piezo and the demo cameras' drive, and an open,
+        window follows the piezos and the demo cameras' drive, and an open,
         visible DAQ window shows the event. Unlike poll_daq, a device list
         is never kept back: the control request itself is waiting for it.
 
@@ -5334,8 +4928,9 @@ class StreamWindow(QWidget):
 
         Args: base is the DaqSettings the changes start from; merged is
             what will be applied.
-        Returns: Text such as "piezo_on: off → on, piezo_mode: hold →
-            triangle (2 changed)", or "no settings changed".
+        Returns: Text such as "piezo_on: False → True,
+            piezo_phase_per_frame_deg: 180.0 → 90.0 (2 changed)", or "no
+            settings changed".
         """
         before, after = base.to_dict(), merged.to_dict()
         changed = [name for name in after if after[name] != before[name]]
@@ -5351,10 +4946,11 @@ class StreamWindow(QWidget):
         Args: changes is a dict of DaqSettings fields, laid over the
             settings last applied (or the saved ones).
         Returns: The reply fields: what the outputs now do. Raises
-            ControlError for a rejected setting or a checklist not yet
-            ticked off.
+            ControlError for a rejected setting. With the piezos on and no
+            piezo_frequency_hz given, the triangles get the frequency the
+            shared frame rate needs.
         """
-        controller, state, saved = self._daq_state()
+        _, state, saved = self._daq_state()
         device = state["device"]
         if device is None:
             raise control.ControlError(
@@ -5362,22 +4958,17 @@ class StreamWindow(QWidget):
         base = self._daq_base(state, saved)
         candidate = replace(base, **changes)
         merged = replace(candidate, device=device.name)
+        if merged.piezo_on and "piezo_frequency_hz" not in changes:
+            frequency, _ = daq.follow_frequency(merged, self.caller.call(self.window.piezo_fps))
+            if frequency is not None and daq.MIN_TRIANGLE_HZ <= frequency <= daq.MAX_TRIANGLE_HZ:
+                merged = replace(merged, piezo_frequency_hz=frequency)
         found = daq.problems(merged)
         if found:
             raise control.ControlError("the DAQ refused the settings: "
                                        + " ".join(found), 400)
         changed = self._daq_changed_text(base, merged)
-        if daq.drives(merged) and not controller.is_armed(merged):
-            raise control.ControlError(
-                daq.CHECKLIST_REQUIRED + ' Run the "checklist" action to show '
-                "it on the app's screen.", 409)
-        if self.window.piezo_tuner is not None:  # new settings replace what it tunes
-            self.caller.call(lambda: self.window.set_auto_tune(
-                False, "new settings were applied"))
-        # Saved first, as the DAQ window's Apply does: the settings are what
-        # you want even while the checklist is still waiting.
-        self.caller.call(lambda: QSettings("ESPI", "espi_live").setValue(
-            DAQ_SETTINGS_KEY, json.dumps(merged.to_dict())))
+        # Saved first, as the DAQ window's Apply does (with the outputs off).
+        self.caller.call(lambda: self.window.save_daq_settings(merged))
         kind, plan = self._daq_roundtrip("apply", ("applied", "rejected"),
                                          self.DAQ_TIMEOUT_S, settings=merged)
         if kind == "rejected":
@@ -5421,147 +5012,156 @@ class StreamWindow(QWidget):
         self.window.log.write(f"Control: NI DAQ self-test: {outcome}")
         return {"passed": passed, "lines": lines}
 
-    def _daq_step(self, volts):
-        """Hold the piezo at a level, as a phase step does.
+    def _daq_piezo(self, on):
+        """Switch both piezos on (0–9.5 V triangles at the shared rate's frequency) or off.
 
-        Args: volts is the level at the DAQ.
-        Returns: The reply fields: the level and what was written. Raises
-            ControlError when no piezo is assigned or the DAQ refuses the
-            level.
-        """
-        controller, state, saved = self._daq_state()
-        device = state["device"]
-        if device is None:
-            raise control.ControlError(
-                "connect to a NI device first (the connect action)", 409)
-        base = self._daq_base(state, saved)
-        if base.piezo_output == daq.OFF:
-            raise control.ControlError(
-                "assign the piezo driver to an analog output first (apply "
-                "with piezo_output)", 400)
-        moved = replace(base, piezo_on=True, piezo_mode=daq.HOLD,
-                        piezo_voltage_v=float(volts))
-        try:
-            written = controller.move_piezo(moved, volts, self.DAQ_TIMEOUT_S)
-        except daq.PiezoMoveError as exc:
-            raise control.ControlError(str(exc), 400) from None
-        self._daq_flush(controller)
-        self.caller.call_async(lambda: self.window.set_daq_drive(written.drive))
-        self.caller.call_async(lambda: self.window._control_daq_form(moved))
-        self.window.log.write(f"Control: NI DAQ: piezo held at {float(volts):g} V.")
-        return {"volts": float(volts), "summary": written.summary}
-
-    def _daq_attach(self, camera_index):
-        """Give the piezo to a camera's Phase view.
-
-        Args: camera_index is the channel's position (the service resolved
-            it; the displayed camera by default).
-        Returns: The reply fields: the camera, now in the Phase view.
-            Raises ControlError when no device is connected, the piezo is
-            unassigned or the checklist does not cover it.
-        """
-        controller, state, saved = self._daq_state()
-        device = state["device"]
-        if device is None:
-            raise control.ControlError(
-                "connect to a NI device first (the connect action)", 409)
-        base = self._daq_base(state, saved)
-        if base.piezo_output == daq.OFF:
-            raise control.ControlError(
-                "assign the piezo driver to an analog output first (apply "
-                "with piezo_output)", 400)
-        if not controller.is_armed(replace(base, piezo_on=True)):
-            raise control.ControlError(
-                daq.CHECKLIST_REQUIRED + ' Run the "checklist" action to show '
-                "it on the app's screen.", 409)
-        label = self.caller.call(lambda: self.window._control_daq_attach(
-            camera_index, base, device.simulated))
-        self.window.log.write(f"Control: NI DAQ: the piezo now drives camera "
-                              f"{label}'s Phase view.")
-        return {"camera": label, "mode": "Phase"}
-
-    def _daq_detach(self):
-        """Take the piezo away from the Phase view.
-
-        Args: None.
-        Returns: The reply fields: whether a stepper was attached.
-        """
-        had = self.caller.call(lambda: self.window.phase_stepper is not None)
-        self.caller.call(lambda: self.window._attach_stepper(None))
-        self.window.log.write("Control: NI DAQ: the piezo no longer drives the "
-                              "Phase view.")
-        return {"detached": had}
-
-    def _daq_checklist(self, changes):
-        """Show the safety checklist on the app's screen for these settings.
-
-        Args: changes is a dict of DaqSettings fields laid over the settings
-            the next apply would start from, or None for those as they are.
-        Returns: The reply fields: shown, the checklist's items and the
-            settings they are about. Raises ControlError (409) when no
-            device is connected.
+        Args: on is True to start them, False for 0 V.
+        Returns: The reply fields: on, pending (waiting for the DAQ to
+            connect), text and, once applied, the summary. Raises
+            ControlError (400) when they cannot start, with the reason.
         """
         _, state, saved = self._daq_state()
-        device = state["device"]
-        if device is None:
-            raise control.ControlError(
-                "connect to a NI device first (the connect action)", 409)
-        base = self._daq_base(state, saved)
-        merged = replace(base, **(changes or {}), device=device.name)
-        items = daq.checklist_items(merged)
-        self.caller.call(lambda: self.window._control_daq_checklist(merged))
-        self.window.log.write("Control: NI DAQ: the safety checklist was shown on "
-                              "the app's screen; ticking it arms the device and "
-                              "applies the settings.")
-        return {"shown": True, "items": items, "settings": merged.to_dict()}
-
-    def _daq_approve(self, confirm):
-        """Tick off the safety checklist that is on screen, arm the device and apply.
-
-        This is the control server's stand-in for ticking every box and
-        pressing "Allow drive signals": the caller says, with confirm, that
-        the checklist's items (returned by the checklist action) hold for
-        this wiring.
-
-        Args: confirm must be True; anything else is refused.
-        Returns: The apply reply fields plus approved and the checklist's
-            items. Raises ControlError when confirm is not true (400), no
-            device is connected or no checklist is waiting (409), or the
-            apply itself is refused.
-        """
-        if not confirm:
-            raise control.ControlError(
-                'approve needs "confirm": true, which says every checklist item '
-                "(see the checklist action) is true for this wiring", 400)
-        controller, state, _ = self._daq_state()
         if state["device"] is None:
-            raise control.ControlError(
-                "connect to a NI device first (the connect action)", 409)
-        pending = self.caller.call(self.window._control_daq_take_checklist)
-        if pending is None:
-            raise control.ControlError(
-                'no safety checklist is waiting; run the "checklist" action, read '
-                "its items, then approve", 409)
-        controller.arm(pending)
-        self.window.log.write("NI DAQ: safety checklist ticked off for "
-                              f"{state['device'].label} (approved from the control server).")
-        result = self._daq_apply(pending.to_dict())
-        return {**result, "approved": True, "items": daq.checklist_items(pending)}
+            # As the Piezo on box does: connect the saved device, then apply.
+            if not self.caller.call(lambda: self.window.set_piezo(on)):
+                raise control.ControlError(self.caller.call(self.window.piezo_text), 400)
+            return {"on": on, "pending": on,
+                    "text": self.caller.call(self.window.piezo_text)}
+        base = self._daq_base(state, saved)
+        fps = self.caller.call(self.window.piezo_fps)
+        settings, reason = daq.piezo_switched(base, on, fps)
+        if settings is None:
+            raise control.ControlError(f"the piezos cannot start: {reason}", 400)
+        result = self._daq_apply({"piezo_on": settings.piezo_on,
+                                  "piezo_frequency_hz": settings.piezo_frequency_hz})
+        self.caller.call(self.window.sync_piezo_controls)
+        return {"on": on, "pending": False,
+                "text": self.caller.call(self.window.piezo_text), **result}
 
-    def _daq_tune(self, on):
-        """Start or stop the experimental piezo auto-tune.
+    # ----- frame rate and frame buffers ------------------------------------------
 
-        Args: on is True to start, False to stop.
-        Returns: The reply fields: tuning and note (what it is doing, or why
-            it cannot).
+    def acquisition(self):
+        """Describe the shared frame rate, the frame buffers and every camera's rates.
+
+        For GET /acquisition (and the summary in GET /status).
+
+        Args: None.
+        Returns: MainWindow.rate_status(), read on the GUI thread.
         """
-        self.caller.call(lambda: self.window.set_auto_tune(on))
-        tuning, note = self.caller.call(
-            lambda: (self.window.piezo_tuner is not None, self.window.tune_text()))
-        self.window.log.write("Control: NI DAQ auto-tune "
-                              + ("started." if on else "stopped.")
-                              + (f" {note}" if note else ""))
-        return {"tuning": tuning, "note": note}
+        if self.window.closing:
+            raise control.ControlError("the app is closing", 503)
+        return self.caller.call(self.window.rate_status)
+
+    def acquisition_action(self, action, **arguments):
+        """Run one POST /acquisition action.
+
+        Args: action is a control.ACQUISITION_ACTIONS key ("rate" with fps,
+            "match", or "buffer" with size); arguments are its coerced values.
+        Returns: The new state (acquisition()) plus what the action did.
+            Raises ControlError when it cannot be carried out.
+        """
+        if self.window.closing:
+            raise control.ControlError("the app is closing", 503)
+        if action == "rate":
+            if not self.caller.call(self.window.synced_channels):
+                raise control.ControlError(
+                    "no FLIR or dummy-mode camera is processing, so there is no shared "
+                    "rate to set", 409)
+            fps = self.caller.call(lambda: self.window.set_shared_fps(
+                arguments["fps"], "set from the control server"))
+            self.caller.call(self.window._flush_synced)
+            return {"set_fps": fps, **self.acquisition()}
+        if action == "match":
+            if not self.caller.call(lambda: self.window.start_rate_match("control server")):
+                raise control.ControlError(
+                    "Match rate needs a FLIR or dummy-mode camera that is processing", 409)
+            return {"started": True, **self.acquisition()}
+        try:
+            kept = self.caller.call(lambda: self.window.set_frame_buffer(arguments["size"]))
+        except ValueError as exc:
+            raise control.ControlError(str(exc), 400) from None
+        return {"frame_buffer_choice": kept, **self.acquisition()}
+
+
+class StreamWindow(QWidget):
+    """A second window showing one camera's live stream, beside the main one.
+
+    It draws the channel's newest processed frame on its own timer; the main
+    window's controls and status bar stay untouched. Closing it only closes
+    the window.
+    """
+
+    POLL_MS = 33  # about one frame at 30 fps
+
+    def __init__(self, main):
+        """Build the window and start polling.
+
+        Args: main is the MainWindow that opened it (for the log, the GL or
+            CPU view choice and to be told when this window closes).
+        Returns: None.
+        """
+        super().__init__(None)  # its own top-level window, not a dialog
+        self.main = main
+        self.channel = None
+        self.sequence = None
+        self.setWindowTitle("Second stream")
+        self.resize(ui_scale.px(480), ui_scale.px(360))
+        self.caption = QLabel()
+        self.caption.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.caption.setStyleSheet("color:white;background:rgba(0,0,0,55%);"
+                                   f"padding:2px 8px;border-radius:3px;"
+                                   f"font-size:{ui_scale.px(11)}px;")
+        self.caption.setVisible(False)
+        self.view = GLImageView() if main.using_gl else CpuImageView()
+        layout = QGridLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.view, 0, 0)
+        layout.addWidget(self.caption, 0, 0, Qt.AlignTop | Qt.AlignLeft)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(self.POLL_MS)
+
+    def set_channel(self, channel):
+        """Show another camera's stream.
+
+        Args: channel is a Channel with a running engine, or None to show
+            nothing.
+        Returns: None.
+        """
+        if channel is self.channel:
+            return
+        self.channel = channel
+        self.sequence = None
+        self.view.clear()
+        label = f"{channel.label} (second stream)" if channel is not None \
+            else "Second stream"
+        self.setWindowTitle(label)
+        self.caption.setText(channel.label if channel is not None else "")
+        self.caption.setVisible(channel is not None)
+
+    def poll(self):
+        """Draw the channel's newest frame.
+
+        Args: None.
+        Returns: None.
+        """
+        packet = self.channel.engine.latest_packet() \
+            if self.channel is not None and self.channel.engine is not None else None
+        if packet is None or packet.sequence == self.sequence:
+            return
+        self.sequence = packet.sequence
+        table = display_rgb_table(packet.gamma)
+        self.view.show_packet(packet, table, round(packet.gamma, 4))
+
+    def closeEvent(self, event):
+        """Tell the main window this window is gone.
+
+        Args: event is the Qt close event.
+        Returns: None.
+        """
+        self.main.stream_window = None
+        super().closeEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -5631,22 +5231,20 @@ class MainWindow(QMainWindow):
         self.compare_dialog = None  # ReferenceCompareDialog, built on first use
         self.pixels_dialog = None  # PixelSquareDialog, built on first use
         self.daq = None  # daq.DaqController, made when the DAQ window first opens
-        self.piezo_follow_hz = {}  # driver -> a frame-rate frequency change sent, not yet applied
-        self.piezo_tuner = None  # step_tuning.StepTuner while auto-tune runs
-        self.tune_index = None  # the driver auto-tune tunes, 1 or 2
-        self.tune_engine = None  # the engine whose frames it measures
-        self.tune_settings = None  # the applied triangle it tunes
-        self.tune_sent = None  # (DaqSettings, factor, held) last sent by it
-        self.tune_note = ""  # why auto-tune last stopped
+        self.piezo_follow_pending = None  # a frame-rate frequency sent, not yet applied
+        self.piezo_pending = None  # DaqSettings the Piezo on box waits to apply (connecting)
+        self.piezo_note = ""  # why the piezos did not start, shown beside the boxes
         self.daq_drive = daq.Drive()  # what its outputs produce, for demo cameras
         self.daq_dialog = None  # DaqDialog, built on first use
-        self.control_checklist = None  # the checklist the control server showed, while open
-        self.daq_auto = None  # device name startup connects to once the scan ends
+        self.daq_auto = None  # device the scan should connect to ("*": the first found)
         self.daq_events_lock = threading.Lock()  # the control server drains events too
-        self.phase_steppers = {1: None, 2: None}  # daq.PiezoStepper per driver
-        self.stepper_claims = {}  # Channel -> driver index whose stepper it runs
-        self.piezo_pairing = {1: "", 2: ""}  # driver -> camera profile key
-        self.phase_stepper = None  # the displayed camera's stepper (from phase_steppers)
+        self.phase_stepper = None  # no piezo phase steps any more: always None
+        # One frame rate for every FLIR and dummy-mode camera (rate_sync).
+        self.shared_fps = None  # set from the first synced camera, then by Match rate
+        self.rate_match = None  # rate_sync.RateMatch while a match runs
+        self.rate_matched = None  # frozenset of the channels the last match covered
+        self.rate_behind = rate_sync.Behind()
+        self.rate_note = ""  # the last match result or automatic lowering
         self.view_state = None  # last logged (view size, zoom, image size)
         self.drawn_frames = 0
         self.fps_window_start = time.monotonic()
@@ -5755,6 +5353,9 @@ class MainWindow(QMainWindow):
         if check_updates:
             self.source.start()  # downloads this build's source if it is missing
         self._auto_connect_daq()
+        self._show_rate_state()
+        self._show_buffer_state()
+        self.sync_piezo_controls()
         self.whats_new = updater.take_whats_new()
         if self.whats_new is not None:
             # After the window is on screen, so the notes appear in front of it.
@@ -6434,17 +6035,42 @@ class MainWindow(QMainWindow):
             "value is 0 dB.")
         self.fps = SliderSpin(*DEFAULT_LIMITS["AcquisitionFrameRate"], 0.1, 1,
                               s.fps, " fps")
-        self.fps.set_description(
-            "Requested acquisition rate. The camera may run slower when exposure "
-            "or bandwidth does not allow the request; the status bar shows the "
-            "rate it actually reaches. A typical value is 30 fps.")
         self.exposure.valueChanged.connect(
             lambda v: self.engine.update_settings(exposure_us=v))
         self.gain.valueChanged.connect(lambda v: self.engine.update_settings(gain_db=v))
-        self.fps.valueChanged.connect(lambda v: self.engine.update_settings(fps=v))
+        self.fps.valueChanged.connect(self._fps_changed)
         add(self.exposure, "Exposure", basic=True)
         add(self.gain, "Gain", basic=True)
         add(self.fps, "Requested FPS")
+        self.fps.set_description(
+            "Requested acquisition rate. FLIR and dummy-mode cameras share one rate: "
+            "changing it here changes it for all of them (and the piezo triangles "
+            "follow). Match rate finds the rate processing keeps up with. The status "
+            "bar shows the rate each camera actually reaches.")
+        self.match_rate_button = QPushButton("Match rate")
+        set_tooltip(self.match_rate_button, MATCH_RATE_TIP)
+        self.match_rate_button.clicked.connect(lambda: self.start_rate_match("Match rate"))
+        add(self.match_rate_button, basic=True)
+        self.rate_state = QLabel()
+        set_tooltip(self.rate_state, "The shared frame rate and how it was chosen.")
+        note(self.rate_state, basic=True)
+        self.piezo_box = QCheckBox("Piezo on")
+        set_tooltip(self.piezo_box, PIEZO_ON_TIP)
+        self.piezo_box.toggled.connect(lambda on: self.set_piezo(on))
+        add(self.piezo_box, basic=True)
+        self.piezo_state = QLabel("Piezo off: every piezo output at 0 V.")
+        set_tooltip(self.piezo_state, "What the NI DAQ's piezo outputs are doing.")
+        note(self.piezo_state, basic=True)
+        self.frame_buffer_combo = WheelIgnoringComboBox()
+        for choice, text in FRAME_BUFFER_CHOICES:
+            self.frame_buffer_combo.addItem(text, choice)
+        set_tooltip(self.frame_buffer_combo, FRAME_BUFFER_TIP)
+        self.frame_buffer_combo.currentIndexChanged.connect(
+            lambda _index: self.set_frame_buffer(self.frame_buffer_combo.currentData()))
+        add(self.frame_buffer_combo, "Frame buffer")
+        self.frame_buffer_note = QLabel()
+        set_tooltip(self.frame_buffer_note, FRAME_BUFFER_TIP)
+        note(self.frame_buffer_note)
         self.simulated_object = WheelIgnoringComboBox()
         self.simulated_object.addItems(simulation.SIMULATED_OBJECTS)
         self.simulated_object.setCurrentText(s.demo_object)
@@ -7579,6 +7205,17 @@ class MainWindow(QMainWindow):
                     "Processed: frames the app kept up with. Work: time spent on "
                     "each frame. Displayed: frames drawn, or frozen while the "
                     "display is held.")
+        # With several cameras one readout groups every camera's rates instead.
+        self.rates_status = FixedLabel(
+            "BFS-U3-63S4M-C: camera 99.9 · processed 99.9 · capacity 999 fps · dropped 0")
+        self.rates_status.grow_to_text()
+        set_tooltip(self.rates_status,
+                    "Per camera: camera is its resulting acquisition rate; processed the "
+                    "frames the app processed per second; capacity how many it could "
+                    "process per second (Match rate keeps the shared rate below it); "
+                    "dropped the frames its stream lost since it opened. Displayed: "
+                    "frames drawn on screen.")
+        self.rates_status.setVisible(False)
         self.pixel_status = FixedLabel("x 3088, y 2064: 255")
         set_tooltip(self.pixel_status,
                     "Brightness from 0 to 255 of the image pixel under the pointer.")
@@ -7628,7 +7265,8 @@ class MainWindow(QMainWindow):
         self.status_strip.add_item(self.status_actions_rule)
         self.status_strip.flow.separator = self.status_actions_rule
         for widget in (self.source_badge, self.record_label, self.range_status,
-                       self.camera_fps_status, self.speed_status, self.pixel_status):
+                       self.camera_fps_status, self.speed_status, self.rates_status,
+                       self.pixel_status):
             self.status_strip.add_item(widget)
         self._fit_status_bar()
 
@@ -7735,9 +7373,9 @@ class MainWindow(QMainWindow):
         self.piezo_debug_action.setCheckable(True)
         set_tooltip(self.piezo_debug_action,
                     "Show the piezo's numbers in a strip above the image: the frame rate "
-                    "received, the triangle applied and computed, the phase step per "
-                    "frame measured from the frames, flicker and auto-tune. On screen "
-                    "only: saved frames and recordings never show it.")
+                    "the piezos follow, the triangle applied and computed, the phase step "
+                    "per frame measured from the frames and flicker. On screen only: "
+                    "saved frames and recordings never show it.")
         self.piezo_debug_action.triggered.connect(self._show_piezo_debug)
         menu.addAction(self.piezo_debug_action)
         menu.addSeparator()
@@ -7971,7 +7609,6 @@ class MainWindow(QMainWindow):
             channel.start(self._release_shared_device(channel))
         self.current = channel
         self.region_draw.setChecked(False)
-        self._attach_steppers()  # each camera keeps its own driver's stepper
         self.drawn_sequence = 0
         self.shown_packet = None
         self.view.clear()
@@ -8566,12 +8203,12 @@ class MainWindow(QMainWindow):
         return self.daq
 
     def _auto_connect_daq(self):
-        """At startup, reconnect the NI DAQ saved with a piezo, for the Phase view.
+        """At startup, reconnect the NI DAQ saved with a piezo driver.
 
-        Connecting sets every output to 0 V; nothing is driven until the
-        Phase view steps the piezo. A saved simulated device is reconnected
-        only for a synthetic camera, since it cannot move a real camera's
-        reference beam.
+        Connecting sets every output to 0 V; the piezos stay off until Piezo
+        on is ticked, so ticking it later starts them at once. A saved
+        simulated device is reconnected only for a synthetic camera, since it
+        cannot move a real camera's reference beam.
 
         Args: None.
         Returns: None.
@@ -8582,8 +8219,8 @@ class MainWindow(QMainWindow):
         if saved.device == daq.SIMULATED and not self.current.demo:
             return
         self.daq_auto = saved.device
-        self.log.write(f"NI DAQ: looking for {saved.device}; its piezo drives the "
-                       "Phase view.")
+        self.log.write(f"NI DAQ: looking for {saved.device} for the piezos (they stay "
+                       "off until Piezo on is ticked).")
         self._ensure_daq().request("scan")
 
     @staticmethod
@@ -8601,22 +8238,20 @@ class MainWindow(QMainWindow):
         if not QSettings("ESPI", "espi_live").value(DAQ_SETTINGS_KEY, ""):
             return None
         saved = DaqDialog._saved_settings()
-        return saved if any(daq.piezo_assigned(saved, index)
-                            for index in daq.PIEZOS) else None
+        return saved if daq.assigned_drivers(saved) else None
 
-    def received_fps_for(self, key):
-        """The rate frames arrive from a camera, chosen by its profile key.
+    @staticmethod
+    def save_daq_settings(settings):
+        """Keep DAQ settings for the next runs, with the piezos and generator off.
 
-        Args: key is the camera's profile key, or "" for the displayed one.
-        Returns: Frames per second over the last second (0.0 before any
-            arrive, or when the camera is not open).
+        Every run starts with its outputs at 0 V, so what is saved never
+        switches anything on by itself.
+
+        Args: settings is daq.DaqSettings.
+        Returns: None.
         """
-        if not key:
-            return self.received_fps()
-        channel = self._channel_by_key(key)
-        if channel is None or channel.engine is None:
-            return 0.0
-        return float(channel.engine.status().get("processed_fps") or 0.0)
+        QSettings("ESPI", "espi_live").setValue(
+            DAQ_SETTINGS_KEY, json.dumps(replace(settings, piezo_on=False).to_dict()))
 
     def received_fps(self):
         """The rate frames arrive from the displayed camera.
@@ -8634,19 +8269,6 @@ class MainWindow(QMainWindow):
         """
         return next((channel for channel in self.channels
                      if channel.profile_key == key), None)
-
-    def _driver_of(self, channel):
-        """Which piezo driver a camera is paired to.
-
-        Args: channel is one of self.channels.
-        Returns: The driver index, 1 or 2, whose pairing names this camera;
-            1 when nothing pairs it (the historical default: Thor 1 follows
-            the displayed camera).
-        """
-        for index in (2, 1):
-            if self.piezo_pairing.get(index) == channel.profile_key:
-                return index
-        return 1
 
     def poll_daq(self, defer_devices=False):
         """Handle the DAQ controller's events, for the window and the DAQ window.
@@ -8704,7 +8326,7 @@ class MainWindow(QMainWindow):
 
         Runs on the GUI thread (scheduled by the control backend). The
         applied event already updates the form while the window is open;
-        this covers paths that send no event, such as a held piezo level.
+        this covers a form that was closed.
 
         Args: settings is the DaqSettings to show in the form.
         Returns: None.
@@ -8715,271 +8337,147 @@ class MainWindow(QMainWindow):
         dialog.load(settings)
         dialog.refresh()
 
-    def _control_daq_checklist(self, settings):
-        """Show the safety checklist for settings the control server wants applied.
+    # ----- the piezos ----------------------------------------------------------
 
-        Runs on the GUI thread. The DAQ window gets it through its own
-        checklist flow when it is open; otherwise a checklist opens over the
-        main window, and ticking it arms the device and applies the settings.
+    def piezo_fps(self):
+        """The frame rate the piezo triangles follow.
 
-        Args: settings is the daq.DaqSettings the checklist is shown for.
+        Args: None.
+        Returns: The shared frame rate while a FLIR or dummy-mode camera runs,
+            otherwise the rate frames arrive from the displayed camera.
+        """
+        if self.shared_fps and self.synced_channels():
+            return float(self.shared_fps)
+        return self.received_fps()
+
+    def set_piezo(self, on, base=None):
+        """Switch both piezos on, at the frequency the frame rate needs, or off.
+
+        Ticked, every assigned driver runs the 0–9.5 V triangle at the
+        frequency daq.piezo_switched works out from piezo_fps; unticked,
+        every piezo output goes to 0 V. With no device connected yet, the
+        saved one (or the first one found) is connected first and the
+        settings are applied once it is.
+
+        Args: on is the Piezo on box; base is the DaqSettings to start from
+            (the DAQ window's form), None for the applied settings or else
+            the saved ones.
+        Returns: True when the settings were sent (or wait for the device to
+            connect); False with piezo_note saying why not.
+        """
+        controller = self._ensure_daq()
+        status = controller.status()
+        if base is None:
+            base = status["settings"] or DaqDialog._saved_settings()
+        settings, reason = daq.piezo_switched(base, on, self.piezo_fps())
+        if settings is None:
+            self.piezo_note = reason
+            self.log.warning(f"Piezo not started: {reason}")
+            self.sync_piezo_controls()
+            return False
+        self.piezo_note = ""
+        self.save_daq_settings(settings)
+        if on:
+            self.log.write(f"Piezo on: {daq.follow_text(settings, self.piezo_fps())}")
+        else:
+            self.log.write("Piezo off: every piezo output to 0 V.")
+        if status["device"] is None:
+            if on:
+                self.piezo_pending = settings
+                self.daq_auto = settings.device or (daq.SIMULATED if self.current.demo
+                                                    else "*")
+                self.log.write("NI DAQ: connecting for the piezos…")
+                controller.request("scan")
+        else:
+            self.piezo_pending = None
+            self.piezo_follow_pending = None
+            controller.request("apply", settings=settings)
+        self.sync_piezo_controls()
+        return True
+
+    def piezo_on(self):
+        """Tell whether the piezos run (or are about to, once the DAQ connects).
+
+        Args: None.
+        Returns: True while the applied settings have the piezos on.
+        """
+        if self.piezo_pending is not None:
+            return self.piezo_pending.piezo_on
+        applied = self.daq.status()["settings"] if self.daq is not None else None
+        return bool(applied is not None and applied.piezo_on and
+                    daq.assigned_drivers(applied))
+
+    def piezo_text(self):
+        """Describe what the piezo outputs do, for the controls and the control server.
+
+        Args: None.
+        Returns: One or two sentences.
+        """
+        if self.piezo_note:
+            return f"Piezo off: {self.piezo_note}"
+        if self.piezo_pending is not None:
+            return "Piezo: connecting to the NI DAQ…"
+        applied = self.daq.status()["settings"] if self.daq is not None else None
+        if not self.piezo_on():
+            return "Piezo off: every piezo output at 0 V."
+        where = " and ".join(f"Thor {index}" for index in daq.assigned_drivers(applied))
+        return (f"Piezo on ({where}): {daq.PIEZO_FLOOR_V:g}–{daq.PIEZO_TOP_V:g} V at "
+                f"{applied.piezo_frequency_hz:.4g} Hz. "
+                + daq.follow_text(applied, self.piezo_fps()))
+
+    def sync_piezo_controls(self):
+        """Show the piezos' state in the main window's box and the DAQ window's.
+
+        Args: None.
         Returns: None.
         """
-        dialog = self.daq_dialog
-        if dialog is not None:
-            dialog.load(settings)
-            dialog._ask_checklist(settings)
-            return
-        if self.control_checklist is not None:
-            self.control_checklist.close()
-        box = DaqChecklistDialog(self, settings)
-
-        def allowed():
-            """Arm the device and apply the settings (the checklist's Allow)."""
-            self.daq.arm(settings)
-            self.log.write("NI DAQ: safety checklist ticked off for "
-                           f"{settings.device or 'the device'} (from the control server).")
-            self.daq.request("apply", settings=settings)
-
-        box.accepted.connect(allowed)
-        self.control_checklist = box
-        box.open()
-
-    def _control_daq_pending_checklist(self):
-        """Find the safety checklist that is open on screen, if any.
-
-        Runs on the GUI thread. Looks at the one the control server opened
-        over the main window and at the DAQ window's own.
-
-        Args: None.
-        Returns: The open DaqChecklistDialog, or None.
-        """
-        for dialog in (self.control_checklist, getattr(self.daq_dialog, "checklist", None)):
-            if dialog is not None and dialog.isVisible():
-                return dialog
-        return None
-
-    def _control_daq_take_checklist(self):
-        """Close the open safety checklist without applying, and hand back its settings.
-
-        Runs on the GUI thread. The control server approves a checklist by
-        arming the controller and applying the settings itself (so it can
-        report the result), so the dialog is rejected, not accepted.
-
-        Args: None.
-        Returns: The daq.DaqSettings the checklist was shown for, or None
-            when no checklist is open.
-        """
-        dialog = self._control_daq_pending_checklist()
-        if dialog is None:
-            return None
-        settings = dialog.settings
-        dialog.reject()
-        return settings
-
-    def _control_daq_attach(self, index, settings, simulated):
-        """Display a camera and give its Phase view the piezo (control server).
-
-        Runs on the GUI thread. A camera other than the displayed one is
-        displayed first, as a person would.
-
-        Args: index is the channel's position (out of range: the displayed
-            one); settings is the DaqSettings the stepper steps with;
-            simulated says whether the device drives no hardware.
-        Returns: The camera's label.
-        """
-        channel = self.current
-        if isinstance(index, int) and 0 <= index < len(self.channels):
-            channel = self.channels[index]
-        if channel is not self.current:
-            self.show_channel(channel)
-        self._attach_stepper(phase.PiezoStepper(self.daq, settings, simulated))
-        return channel.label
+        on = self.piezo_on()
+        boxes = [self.piezo_box]
+        if self.daq_dialog is not None:
+            boxes.append(self.daq_dialog.piezo_on)
+        for box in boxes:
+            if box.isChecked() != on:
+                box.blockSignals(True)
+                box.setChecked(on)
+                box.blockSignals(False)
+        self.piezo_state.setText(self.piezo_text())
 
     def _follow_frame_rate(self):
-        """Keep piezo triangles that follow a frame rate at the frequency it needs.
+        """Keep the piezo triangles at the frequency the shared frame rate needs.
 
-        Each driver follows the frame rate of the camera it is paired to (the
-        displayed one when nothing is paired). The frequency is set again
-        only when the frame rate moves it by more than daq.FOLLOW_TOLERANCE,
-        since each change restarts the triangle.
+        The frequency is set again only when the rate moves it by more than
+        the follow threshold (piezo_follow_tolerance_pct), since each change
+        restarts the triangles; nothing is sent while a rate match runs.
 
         Args: None.
         Returns: None.
         """
         if self.daq is None or self.closing:
             return
-        if self.piezo_tuner is not None:  # auto-tune follows the frame rate itself
-            self._run_tuner()
+        if self.daq_dialog is not None:
+            self.daq_dialog.follow_frame_rate()
+        if self.rate_match is not None or self.piezo_follow_pending is not None:
             return
         applied = self.daq.status()["settings"]
         if applied is None:
             return
-        wanted = applied
-        changes = {}
-        for index in daq.PIEZOS:
-            if not daq.pget(applied, index, "on") or \
-                    not daq.pget(applied, index, "follow_fps"):
-                continue
-            pending = self.piezo_follow_hz.get(index)
-            if pending is not None:  # a change is on its way
-                wanted = daq.pset(wanted, index, frequency_hz=pending)
-                continue
-            fps = self.received_fps_for(daq.pget(applied, index, "camera"))
-            settings = daq.followed(applied, fps, index)
-            if settings is None:
-                continue
-            wanted = daq.pset(wanted, index,
-                              frequency_hz=daq.pget(settings, index, "frequency_hz"))
-            changes[index] = (fps, daq.pget(settings, index, "frequency_hz"),
-                              daq.pget(settings, index, "phase_per_frame_deg"))
-        if self.daq_dialog is not None and self.daq_dialog.isVisible():
-            self.daq_dialog.follow_frame_rate()
-        if not changes or not self.daq.is_armed(wanted):
+        fps = self.piezo_fps()
+        wanted = daq.followed(applied, fps)
+        if wanted is None:
             return
-        for index, (fps, frequency, per_frame) in changes.items():
-            which = ("the piezo triangle follows the camera's" if index == 1
-                     else "the second piezo's triangle follows its camera's")
-            self.log.write(f"NI DAQ: {which} {fps:.1f} fps: "
-                           f"{frequency:.4g} Hz for {per_frame:g}° per frame.")
-            self.piezo_follow_hz[index] = frequency
+        self.log.write(f"NI DAQ: the piezo triangles follow {fps:.1f} fps: "
+                       f"{wanted.piezo_frequency_hz:.4g} Hz for "
+                       f"{wanted.piezo_phase_per_frame_deg:g}° per frame.")
+        self.piezo_follow_pending = wanted.piezo_frequency_hz
         self.daq.request("apply", settings=wanted)
 
-    def set_auto_tune(self, on, reason=""):
-        """Start or stop the experimental auto-tune of the piezo triangle.
-
-        It needs an applied triangle with the piezo on. Stopping by hand keeps
-        the tuned frequency (and puts the triangle back after the noise
-        hold); stopping for a reason (the DAQ stopped, settings changed) sends
-        nothing.
-
-        Args: on is True to start; reason says why it stops, "" when the
-            user turned it off.
-        Returns: None.
-        """
-        if on and self.piezo_tuner is None:
-            applied = self.daq.status()["settings"] if self.daq is not None else None
-            index = self._driver_of(self.current)
-            if applied is None or not daq.pget(applied, index, "on") or \
-                    not daq.piezo_assigned(applied, index) or \
-                    daq.pget(applied, index, "mode") != daq.TRIANGLE:
-                self.tune_note = ("Auto-tune needs a piezo triangle: choose Triangle, tick "
-                                  "Piezo on and Apply first.")
-            else:
-                self.piezo_tuner = step_tuning.StepTuner()
-                self.tune_index = index
-                self.tune_engine, self.tune_settings = self.engine, applied
-                self.tune_sent, self.tune_note = None, ""
-                which = "" if index == 1 else "Thor 2's "
-                self.log.write("Auto-tune (experimental): on. The piezo holds still to "
-                               "measure the camera noise, then the triangle's frequency is "
-                               f"tuned for a 180° step per frame on {which}output. Keep "
-                               "the object still.")
-        elif not on and self.piezo_tuner is not None:
-            tuner, self.piezo_tuner = self.piezo_tuner, None
-            index, self.tune_index = self.tune_index, None
-            wanted = self._tune_target(tuner.scale, False)
-            self.tune_note = f"Auto-tune stopped: {reason}." if reason else ""
-            if reason:
-                self.log.write(f"Auto-tune (experimental): stopped, {reason}.")
-            else:
-                self.log.write(f"Auto-tune (experimental): off; the triangle keeps "
-                               f"{daq.pget(wanted, index, 'frequency_hz'):.4g} Hz "
-                               f"(×{tuner.scale:.3f}).")
-                if self.tune_sent is None or self.tune_sent[0] != wanted:
-                    self._send_tuned(wanted)
-        self._sync_step_monitor()
-        if self.daq_dialog is not None:
-            self.daq_dialog.show_auto_tune()
-
-    def tune_text(self):
-        """Say what auto-tune is doing, or why it last stopped.
-
-        Args: None.
-        Returns: One sentence, or "".
-        """
-        if self.piezo_tuner is not None:
-            return self.piezo_tuner.describe()
-        return self.tune_note
-
-    def _tune_target(self, scale, hold):
-        """Work out the piezo settings auto-tune wants now.
-
-        Args: scale is the tuner's factor on the frequency; hold is True while
-            it measures the noise with the piezo still.
-        Returns: daq.DaqSettings: the tuned triangle (its frequency follows
-            the frame rate when Follow is on), or the piezo held at the
-            triangle's centre.
-        """
-        index = self.tune_index or 1
-        base = self.tune_settings
-        if hold:
-            return daq.pset(base, index, mode=daq.HOLD,
-                            voltage_v=(daq.pget(base, index, "bottom_v")
-                                       + daq.pget(base, index, "top_v")) / 2)
-        frequency = daq.pget(base, index, "frequency_hz")
-        if daq.pget(base, index, "follow_fps"):
-            computed, _ = daq.follow_frequency(base, self.received_fps(), index)
-            frequency = computed or frequency
-        frequency = min(daq.MAX_TRIANGLE_HZ, max(daq.MIN_TRIANGLE_HZ, frequency * scale))
-        return daq.pset(base, index, frequency_hz=frequency)
-
-    def _send_tuned(self, settings):
-        """Apply settings auto-tune chose, if the safety checklist allows them.
-
-        Args: settings is daq.DaqSettings.
-        Returns: True when they were sent.
-        """
-        if not self.daq.is_armed(settings):
-            return False
-        self.daq.request("apply", settings=settings)
-        return True
-
-    def _run_tuner(self):
-        """Measure, let the tuner decide, and apply what it wants.
-
-        Args: None.
-        Returns: None.
-        """
-        tuner = self.piezo_tuner
-        if self.engine is not self.tune_engine:
-            self.set_auto_tune(False, "the displayed camera changed")
-            return
-        if self.engine.settings().mode == "Phase":
-            self.set_auto_tune(False, "the Phase view steps the piezo itself; use the "
-                               "Previous view")
-            return
-        now = time.monotonic()
-        before = tuner.state
-        tuner.update(now, self.tune_engine.step_monitor)
-        if tuner.state != before and tuner.state in ("holding", "lost"):
-            self.log.write(f"Auto-tune (experimental): {tuner.describe()}")
-        wanted = self._tune_target(tuner.scale, tuner.wants_hold)
-        sent = self.tune_sent
-        key = (tuner.scale, tuner.wants_hold)
-        index = self.tune_index or 1
-        if sent is not None and (sent[1], sent[2]) == key:
-            old = daq.pget(sent[0], index, "frequency_hz")
-            if abs(daq.pget(wanted, index, "frequency_hz") - old) <= \
-                    daq.FOLLOW_TOLERANCE * old:
-                return  # nothing new (a small frame-rate drift is left alone)
-        if not self._send_tuned(wanted):
-            self.set_auto_tune(False, "the safety checklist does not cover these outputs")
-            return
-        self.tune_sent = (wanted, tuner.scale, tuner.wants_hold)
-        tuner.changed(now)
-        if not tuner.wants_hold:
-            self.log.write(f"Auto-tune (experimental): "
-                           f"{daq.pget(wanted, index, 'frequency_hz'):.4g} Hz "
-                           f"(×{tuner.scale:.3f}).")
-
     def _sync_step_monitor(self):
-        """Measure the step only on the displayed camera, and only when needed.
+        """Measure the step only on the displayed camera, and only for the overlay.
 
         Args: None.
         Returns: None.
         """
-        wanted = self.piezo_tuner is not None or self.piezo_debug_action.isChecked()
+        wanted = self.piezo_debug_action.isChecked()
         for channel in self.channels:
             engine = channel.engine
             if engine is not None:
@@ -9000,277 +8498,375 @@ class MainWindow(QMainWindow):
             self.piezo_debug.setText(self.piezo_debug_text())
 
     def piezo_debug_text(self):
-        """Build the overlay's lines from the DAQ, the frames and auto-tune.
+        """Build the overlay's lines from the DAQ and the frames.
 
         Args: None.
         Returns: Text of a few lines.
         """
-        fps = self.received_fps()
-        lines = [f"camera   {fps:.1f} fps received"]
+        fps = self.piezo_fps()
+        shared = bool(self.shared_fps and self.synced_channels())
+        lines = [f"rate     {fps:.1f} fps " + ("shared" if shared else "received")]
         applied = self.daq.status()["settings"] if self.daq is not None else None
-        if applied is None:
+        if applied is None or not applied.piezo_on or not daq.assigned_drivers(applied):
             lines.append("piezo    not driven")
-        for index in daq.PIEZOS:
-            if applied is None:
-                break
-            name = "piezo" if index == 1 else "piezo2"
-            if not daq.pget(applied, index, "on") or not daq.piezo_assigned(applied, index):
-                if daq.piezo_assigned(applied, index) or index == 1:
-                    lines.append(f"{name}   not driven")
-                continue
-            mode = daq.pget(applied, index, "mode")
-            driver_fps = self.received_fps_for(daq.pget(applied, index, "camera")) \
-                if daq.pget(applied, index, "camera") else fps
-            if mode == daq.TRIANGLE:
-                lines.append(f"{name}   triangle {daq.pget(applied, index, 'bottom_v'):g}–"
-                             f"{daq.pget(applied, index, 'top_v'):g} V at "
-                             f"{daq.pget(applied, index, 'frequency_hz'):.4g} Hz")
-                computed, reason = daq.follow_frequency(applied, driver_fps, index)
-                lines.append("formula  " + (
-                    f"{computed:.4g} Hz for "
-                    f"{daq.pget(applied, index, 'phase_per_frame_deg'):g}°/frame"
-                    if computed is not None else reason))
-            elif mode == daq.HOLD:
-                lines.append(f"{name}   held at {daq.pget(applied, index, 'voltage_v'):g} V")
-            else:
-                lines.append(f"{name}   sine {daq.pget(applied, index, 'amplitude_v'):g} V peak")
-        tuner = self.piezo_tuner
-        noise = tuner.noise if tuner is not None else 0.0
-        stats = self.engine.step_monitor.stats(time.monotonic() - PIEZO_DEBUG_WINDOW_S,
-                                               noise)
+        else:
+            where = "+".join(f"Thor {index}" for index in daq.assigned_drivers(applied))
+            lines.append(f"piezo    {where} {daq.PIEZO_FLOOR_V:g}–{daq.PIEZO_TOP_V:g} V at "
+                         f"{applied.piezo_frequency_hz:.4g} Hz")
+            computed, reason = daq.follow_frequency(applied, fps)
+            lines.append("formula  " + (
+                f"{computed:.4g} Hz for {applied.piezo_phase_per_frame_deg:g}°/frame"
+                if computed is not None else reason))
+        stats = self.engine.step_monitor.stats(time.monotonic() - PIEZO_DEBUG_WINDOW_S, 0.0)
         if stats is None:
             lines.append("step     waiting for frames")
         else:
-            measured = "" if noise else " (noise not taken off)"
-            lines.append(f"step     {stats.step_deg:.0f}°/frame  D2/D1 {stats.q:.2f}"
-                         f"{measured}")
-            lines.append(f"D1       {stats.d1:.4g}  noise {noise:.4g}  flicker "
-                         f"{stats.flicker:.0%}")
-        if tuner is not None:  # short, so the overlay stays clear of the watermark
-            lines.append(f"tune     {tuner.state} ×{tuner.scale:.3f}")
+            lines.append(f"step     {stats.step_deg:.0f}°/frame  D2/D1 {stats.q:.2f} "
+                         "(noise not taken off)")
+            lines.append(f"D1       {stats.d1:.4g}  flicker {stats.flicker:.0%}")
         return "\n".join(lines)
 
     def _daq_event(self, kind, payload):
-        """Follow the piezos: attach them to their paired cameras, or take them away.
-
-        A device whose saved settings assign a piezo driver makes the Phase
-        view that driver's paired camera's view (the displayed camera when
-        nothing is paired, as it always has been). Applying settings in the
-        DAQ window updates the steps; 0 V, an error or a disconnect stops
-        them.
+        """Follow the NI DAQ for the piezos and the demo cameras' drive.
 
         Args: kind and payload are the controller's event.
         Returns: None.
         """
         if kind in ("applied", "rejected", "zeroed", "failed", "closed", "fault"):
-            self.piezo_follow_hz = {}  # frequency changes sent have been answered
-        if kind in ("rejected", "zeroed", "failed", "closed", "fault") and \
-                self.piezo_tuner is not None:
-            self.set_auto_tune(False, f"the NI DAQ outputs were {kind}"
-                               if kind != "rejected" else "the NI DAQ refused a setting")
+            self.piezo_follow_pending = None  # a frequency change sent has been answered
         if kind == "devices" and self.daq_auto is not None and self.daq_dialog is None:
             wanted, self.daq_auto = self.daq_auto, None
-            names = [info.name for info in payload[0]] + [daq.SIMULATED]
-            if wanted in names:
-                self.daq.request("connect", device=wanted)
+            names = [info.name for info in payload[0]]
+            device = (names[0] if names else None) if wanted == "*" else (
+                wanted if wanted in names + [daq.SIMULATED] else None)
+            if device is not None:
+                self.daq.request("connect", device=device)
             else:
-                self.log.write(f"NI DAQ: {wanted} was not found, so the Phase view "
-                               "has no piezo. Plug it in and open Devices > NI DAQ.")
+                self.log.write(f"NI DAQ: {'no device' if wanted == '*' else wanted} was "
+                               "found, so the piezos cannot run. Plug it in and open "
+                               "Devices > NI DAQ.")
+                if self.piezo_pending is not None:
+                    self.piezo_pending = None
+                    self.piezo_note = "no NI DAQ was found (Devices > NI DAQ)."
         elif kind == "connected":
             self.set_daq_drive(daq.Drive())  # a new connection starts at 0 V
-            saved = self._saved_piezo()
-            if saved is None:
-                self._take_steppers()
-                return
-            # Everything is at 0 V after connecting, so the generator and both
-            # drivers stay off until a step or an Apply turns one on.
-            base = replace(saved, device=payload.device.name, generator_on=False)
-            off_both = daq.pset(daq.pset(base, 1, on=False), 2, on=False)
-            simulated = payload.device.simulated
-            for index in daq.PIEZOS:
-                stepper = None
-                if daq.piezo_assigned(base, index) and \
-                        self.daq.is_armed(daq.pset(off_both, index, on=True)):
-                    stepper = phase.PiezoStepper(self.daq, off_both, simulated, index)
-                self.phase_steppers[index] = stepper
-            self._read_pairing(base)
-            if not any(self.phase_steppers.values()):
-                self._take_steppers()
-                self.log.write("Phase view: the NI DAQ piezo waits for the safety "
-                               "checklist (Devices > NI DAQ…, then Apply with the "
-                               "piezo on).")
-                return
-            self._attach_steppers(self._arrived())
+            pending, self.piezo_pending = self.piezo_pending, None
+            if pending is not None:
+                self.daq.request("apply", settings=replace(pending, device=payload.device.name))
         elif kind == "applied":
             self.set_daq_drive(payload.drive)
-            applied = self.daq.status()["settings"]
-            device = self.daq.status()["device"]
-            simulated = device is not None and device.simulated
-            for index in daq.PIEZOS:
-                self.phase_steppers[index] = (
-                    phase.PiezoStepper(self.daq, applied, simulated, index)
-                    if applied is not None and daq.piezo_assigned(applied, index)
-                    else None)
-            self._read_pairing(applied)
-            self._attach_steppers(self._arrived())
+            self.piezo_note = ""
+        elif kind == "rejected":
+            self.piezo_note = " ".join(payload)
         elif kind in ("zeroed", "failed", "closed", "fault"):
             if kind == "fault":
                 self.log.write(f"NI DAQ self-check: {payload}. Every output was set to 0 V.")
+            self.piezo_pending = None
             self.set_daq_drive(daq.Drive())
-            if any(self.phase_steppers.values()):
-                self.log.write("Phase view: piezo stepping stopped (the NI DAQ outputs "
-                               "are at 0 V or disconnected).")
-                self._take_steppers()
-
-    def _read_pairing(self, settings):
-        """Record which camera each driver steps, from DaqSettings.
-
-        Args: settings is daq.DaqSettings (the applied or saved ones), or
-            None to forget the pairing.
-        Returns: None.
-        """
-        self.piezo_pairing = {index: (daq.pget(settings, index, "camera")
-                                      if settings is not None else "")
-                              for index in daq.PIEZOS}
-
-    def _take_steppers(self):
-        """Remove every piezo stepper from every engine.
-
-        Args: None.
-        Returns: None.
-        """
-        self.phase_steppers = {index: None for index in daq.PIEZOS}
-        self._attach_steppers()
-
-    def _arrived(self):
-        """Name the drivers whose stepper is new since the last attach.
-
-        Args: None.
-        Returns: A frozenset of driver indexes whose stepper object changed
-            (a new attach), so the Phase view may start for its camera.
-        """
-        arrived = frozenset(index for index in daq.PIEZOS
-                            if self.phase_steppers.get(index) is not None
-                            and getattr(self, "_attached_steppers", {}).get(index)
-                            is not self.phase_steppers.get(index))
-        self._attached_steppers = dict(self.phase_steppers)
-        return arrived
-
-    def _attach_stepper(self, stepper):
-        """Attach one driver's stepper, or take every stepper away.
-
-        The historical single-stepper entry point: a stepper attaches where
-        its pairing (or, with none, the displayed camera) says; None clears
-        every driver.
-
-        Args: stepper is a phase.PiezoStepper, or None.
-        Returns: None.
-        """
-        if stepper is None:
-            self._take_steppers()
-            return
-        self.phase_steppers[stepper.index] = stepper
-        self._attach_steppers(self._arrived())
-
-    def _attach_steppers(self, arrivals=frozenset()):
-        """Give each paired camera's engine its driver's stepper, and only that.
-
-        A driver whose pairing names a camera attaches there; a camera two
-        drivers name goes to Thor 1. When no driver is paired at all, Thor 1
-        follows the displayed camera, as it always has. A stepper that just
-        arrived for the displayed camera makes the Phase view its view.
-
-        Args: arrivals is a frozenset of driver indexes whose stepper is new
-            (from _arrived), for the Phase-view auto-selection.
-        Returns: None.
-        """
-        previous = self.stepper_claims
-        claims = {}
-        paired_any = any(self.piezo_pairing.values())
-        for index in daq.PIEZOS:
-            stepper = self.phase_steppers.get(index)
-            if stepper is None:
-                continue
-            channel = self._channel_by_key(self.piezo_pairing.get(index, ""))
-            if channel is not None and channel not in claims:
-                claims[channel] = index
-            elif channel is None and not paired_any and self.current not in claims:
-                claims[self.current] = index
-        self.stepper_claims = claims
-        for channel in self.channels:
-            engine = channel.engine
-            if engine is None:
-                continue
-            index = claims.get(channel)
-            engine.set_phase_stepper(
-                self.phase_steppers.get(index) if index is not None else None)
-        self.phase_stepper = (self.phase_steppers.get(claims[self.current])
-                              if self.current in claims else None)
-        if self.current in claims and previous.get(self.current) != \
-                claims[self.current] and claims[self.current] in arrivals:
-            self.engine.update_settings(mode="Phase")
-            self._load_settings(self.engine.settings(), self.current.limits)
-            stepper = self.phase_stepper
-            self.log.write(f"NI DAQ piezo on {daq.output_label(daq.pget(stepper.settings, claims[self.current], 'output'))} "
-                           f"(Thor {claims[self.current]}): Phase view on "
-                           "(phase-shifting ESPI).")
-        self._show_phase_state()
+        self.sync_piezo_controls()
 
     def _show_phase_state(self):
-        """Describe the displayed camera's piezo under Phase shifting and enable Calibrate.
+        """Say that the Phase view has no piezo steps.
 
         Args: None.
         Returns: None.
         """
-        stepper = self.phase_stepper
-        self.calibrate_phase_button.setEnabled(stepper is not None)
-        # The Phase view button takes toolbar room only when it can work, or
-        # while the displayed camera is in that view (so it can be left).
-        self.phase_mode_action.setVisible(
-            stepper is not None or self.engine.settings().mode == "Phase")
-        if stepper is None:
-            self.phase_state.setText(
-                "Piezo: not connected. Assign a piezo driver in Devices > NI DAQ "
-                "(and pair it to this camera there); the Phase view then starts "
-                "by itself.")
-            return
-        s = stepper.settings
-        simulated = " Simulated device: nothing is driven." if stepper.simulated else ""
-        thor = "" if stepper.index == 1 else " (Thor 2)"
+        # The Phase view button only shows while a camera is in that view, so
+        # it can be left; nothing can step a piezo for it any more.
+        self.phase_mode_action.setVisible(self.engine.settings().mode == "Phase")
         self.phase_state.setText(
-            f"Piezo{thor}: {daq.output_label(daq.pget(s, stepper.index, 'output'))}, "
-            f"from {daq.pget(s, stepper.index, 'voltage_v'):g} V "
-            f"in steps of {daq.pget(s, stepper.index, 'step_v'):.4g} V.{simulated}")
+            "Phase stepping is off: the NI DAQ's piezos only run the frame-rate "
+            "triangle (Piezo on), so the Phase view shows camera frames.")
 
-    def calibrate_phase(self):
-        """Measure the piezo's phase step and set the voltage per step.
+    # ----- one frame rate for every synced camera -------------------------------
+
+    def _is_synced(self, channel):
+        """Tell whether a camera takes the shared frame rate.
+
+        Args: channel is one of self.channels.
+        Returns: True for a processing FLIR or dummy-mode camera.
+        """
+        engine = channel.engine
+        if engine is None:
+            return False
+        info = engine.camera_info or channel.info
+        return rate_sync.synced(getattr(info, "kind", None), engine.demo)
+
+    def synced_channels(self):
+        """List the cameras that share the frame rate.
 
         Args: None.
-        Returns: None; the result arrives as a "phase_calibrated" event.
+        Returns: The processing FLIR and dummy-mode channels, in order.
         """
-        if self.phase_stepper is None:
-            QMessageBox.information(
-                self, "Calibrate phase step",
-                "Connect the NI DAQ and assign the piezo driver first "
-                "(Devices > NI DAQ).")
+        return [channel for channel in self.channels if self._is_synced(channel)]
+
+    def rate_ceiling(self):
+        """The highest frame rate every synced camera reaches.
+
+        Args: None.
+        Returns: fps, or None without a synced camera.
+        """
+        return rate_sync.ceiling([{**DEFAULT_LIMITS, **channel.limits}
+                                  for channel in self.synced_channels()])
+
+    def set_shared_fps(self, fps, reason=""):
+        """Give every synced camera the same frame rate.
+
+        Args: fps is the wanted rate; reason, when given, is logged with it.
+        Returns: The rate set: at least rate_sync.MIN_RATE and at most the
+            ceiling.
+        """
+        top = self.rate_ceiling()
+        fps = max(rate_sync.MIN_RATE, float(fps))
+        if top is not None:
+            fps = min(fps, top)
+        self.shared_fps = fps
+        for channel in self.synced_channels():
+            if channel.engine.settings().fps != fps:
+                channel.engine.update_settings(fps=fps)
+        if self._is_synced(self.current) and abs(self.fps.value() - fps) > 1e-9:
+            self.fps.set_value(fps)
+        self.rate_behind.reset()
+        if reason:
+            self.log.write(f"Frame rate: {fps:.1f} fps for every FLIR and dummy-mode "
+                           f"camera ({reason}).")
+        self._show_rate_state()
+        return fps
+
+    def _fps_changed(self, value):
+        """Take a frame rate typed or dragged in the Camera section.
+
+        Args: value is the new rate.
+        Returns: None; a synced camera's rate goes to every synced camera (and
+            stops a match in progress), any other camera's to it alone.
+        """
+        if not self._is_synced(self.current):
+            self.engine.update_settings(fps=value)
             return
-        self.engine.update_settings(mode="Phase")
-        self._load_settings(self.engine.settings(), self.current.limits)
-        self.engine.request("calibrate_phase")
+        if self.rate_match is not None:
+            self.rate_match = None
+            self.rate_note = "Match stopped: the rate was set by hand."
+        self.set_shared_fps(value)
 
-    def _save_piezo_step(self, volts, index=1):
-        """Keep a calibrated voltage per step in the saved DAQ settings.
+    def start_rate_match(self, reason=""):
+        """Measure the rate processing keeps up with and set every synced camera to it.
 
-        Args: volts is the new voltage per phase step; index is the driver it
-            was measured on, 1 or 2.
+        Args: reason says why, for the log.
+        Returns: True when a match started; False without a synced camera.
+        """
+        channels = self.synced_channels()
+        if not channels:
+            self.rate_note = "Match rate needs a FLIR or dummy-mode camera."
+            self._show_rate_state()
+            return False
+        top = self.rate_ceiling()
+        self.rate_matched = frozenset(channels)
+        self.set_shared_fps(top if top is not None else
+                            (self.shared_fps or self.engine.settings().fps))
+        self.rate_match = rate_sync.RateMatch(time.monotonic(), top, channels)
+        self.rate_note = ""
+        self.log.write(f"Matching the frame rate{f' ({reason})' if reason else ''}: every "
+                       f"synced camera at {self.shared_fps:.1f} fps while processing is "
+                       f"measured for {rate_sync.SETTLE_S + rate_sync.MEASURE_S:.1f} s.")
+        self._show_rate_state()
+        return True
+
+    def _flush_synced(self):
+        """Empty every synced camera's frame queue after the rate changed.
+
+        Args: None.
         Returns: None.
         """
-        saved = daq.pset(DaqDialog._saved_settings(), index, step_v=volts,
-                         quarter_wave_v=volts)
-        QSettings("ESPI", "espi_live").setValue(DAQ_SETTINGS_KEY,
-                                                json.dumps(saved.to_dict()))
-        if self.daq_dialog is not None:
-            self.daq_dialog.set_quarter_wave(volts, index)
+        for channel in self.synced_channels():
+            channel.engine.request("flush")
+
+    def _tick_rate(self):
+        """Run the rate match, start one for new cameras, and lower a rate that is too high.
+
+        Called from the status timer. A match starts by itself once every
+        synced camera has frames and the set of synced cameras is not the one
+        last matched. Afterwards, a camera that falls behind (rate_sync.Behind)
+        lowers the shared rate to 90% of what it processes; nothing raises it
+        by itself.
+
+        Args: None.
+        Returns: None.
+        """
+        now = time.monotonic()
+        channels = self.synced_channels()
+        if self.shared_fps is None and channels:
+            first = self.current if self.current in channels else channels[0]
+            self.shared_fps = first.engine.settings().fps
+        match = self.rate_match
+        if match is not None:
+            if frozenset(channels) != self.rate_matched:
+                self.rate_match = None
+                if channels:
+                    self.start_rate_match("the cameras changed")
+                return
+            match.feed(now, {channel: channel.engine.status().get("capacity_fps")
+                             for channel in channels})
+            if match.done:
+                self.rate_match = None
+                self.rate_note = match.describe(now)
+                if match.result() is not None:
+                    self.set_shared_fps(match.result())
+                    self._flush_synced()
+                self.log.write(f"Frame rate: {self.rate_note}.")
+            self._show_rate_state()
+            return
+        streaming = bool(channels) and all(
+            (channel.engine.status().get("processed_fps") or 0) > 0 for channel in channels)
+        if streaming and frozenset(channels) != self.rate_matched:
+            self.start_rate_match("the cameras started" if self.rate_matched is None
+                                  else "the cameras changed")
+            return
+        if self.shared_fps:
+            for channel in channels:
+                status = channel.engine.status()
+                capacity = status.get("capacity_fps") or 0.0
+                if not self.rate_behind.update(now, channel, capacity, self.shared_fps,
+                                               status.get("dropped", 0)):
+                    continue
+                slow = capacity and capacity < self.shared_fps * rate_sync.BEHIND_RATIO
+                lower = rate_sync.round_down(
+                    (capacity if slow else self.shared_fps) * rate_sync.MARGIN)
+                why = (f"processed only {capacity:.1f} fps" if slow
+                       else "its stream lost frames")
+                if rate_sync.MIN_RATE <= lower < self.shared_fps:
+                    self.rate_note = f"Lowered to {lower:.1f} fps: {channel.label} {why}."
+                    self.set_shared_fps(lower, f"{channel.label} {why}")
+                    self._flush_synced()
+                break
+        self._show_rate_state()
+
+    def rate_text(self):
+        """Describe the shared rate, for the controls and the control server.
+
+        Args: None.
+        Returns: One or two sentences.
+        """
+        if self.rate_match is not None:
+            return self.rate_match.describe(time.monotonic())
+        channels = self.synced_channels()
+        if not channels or not self.shared_fps:
+            return ("This camera keeps its own frame rate: only FLIR and dummy-mode "
+                    "cameras share one.")
+        top = self.rate_ceiling()
+        names = ", ".join(channel.label for channel in channels)
+        text = (f"{self.shared_fps:.1f} fps for {names}"
+                + (f" (camera max {top:.1f})" if top is not None else "") + ".")
+        return f"{text} {self.rate_note}" if self.rate_note else text
+
+    def _show_rate_state(self):
+        """Show the shared rate and any match in the Camera section.
+
+        Args: None.
+        Returns: None.
+        """
+        self.match_rate_button.setEnabled(bool(self.synced_channels())
+                                          and self.rate_match is None)
+        self.rate_state.setText(self.rate_text())
+
+    def rate_status(self):
+        """Report the shared rate, the frame buffers and every camera's rates.
+
+        For the control server's GET /acquisition.
+
+        Args: None.
+        Returns: A dict of plain values.
+        """
+        match = self.rate_match
+        cameras = []
+        for index, channel in enumerate(self.channels):
+            if channel.engine is None:
+                continue
+            status = channel.engine.status()
+            cameras.append({
+                "camera": index, "label": channel.label, "synced": self._is_synced(channel),
+                "requested_fps": channel.engine.settings().fps,
+                "camera_fps": status.get("resulting_fps"),
+                "processed_fps": status.get("processed_fps"),
+                "capacity_fps": status.get("capacity_fps"),
+                "dropped": status.get("dropped", 0),
+                "buffer_frames": status.get("buffer_frames", 0)})
+        return {"shared_fps": self.shared_fps, "ceiling_fps": self.rate_ceiling(),
+                "match": {"running": match is not None,
+                          "remaining_s": match.remaining(time.monotonic()) if match else 0.0,
+                          "text": self.rate_text()},
+                "frame_buffer": {**camera.buffer_status(), "text": self._buffer_text()},
+                "cameras": cameras}
+
+    # ----- frame buffers --------------------------------------------------------
+
+    def set_frame_buffer(self, choice):
+        """Choose each FLIR camera's frame-queue size and keep it for the next runs.
+
+        Args: choice is camera.BUFFER_AUTO or a tier (MB, or text such as "2 GB").
+        Returns: The choice kept (BUFFER_AUTO or MB). Raises ValueError for any
+            other size.
+        """
+        camera.set_buffer_choice(choice)
+        kept = camera.buffer_status()["choice"]
+        QSettings("ESPI", "espi_live").setValue(FRAME_BUFFER_KEY, str(kept))
+        size = ("Auto" if kept == camera.BUFFER_AUTO else camera.tier_label(kept))
+        self.log.write(f"Frame buffer: {size} per FLIR camera, from the next time a camera "
+                       "opens (its queue is set aside when it starts).")
+        self._show_buffer_state()
+        return kept
+
+    def _buffer_text(self):
+        """Describe the frame buffers in force.
+
+        Args: None.
+        Returns: One or two sentences.
+        """
+        state = camera.buffer_status()
+        if state["tier_mb"] is None:
+            text = "Chosen when the first FLIR camera opens."
+        else:
+            text = camera.buffer_tier_text()
+        frames = [f"{channel.label}: {channel.engine.status().get('buffer_frames')} frames"
+                  for channel in self.channels if channel.engine is not None
+                  and channel.engine.status().get("buffer_frames")]
+        return text + (" " + "; ".join(frames) + "." if frames else "")
+
+    def _show_buffer_state(self):
+        """Show the frame-buffer choice and what is in force.
+
+        Args: None.
+        Returns: None.
+        """
+        choice = camera.buffer_status()["choice"]
+        index = self.frame_buffer_combo.findData(choice)
+        if index >= 0 and index != self.frame_buffer_combo.currentIndex():
+            self.frame_buffer_combo.blockSignals(True)
+            self.frame_buffer_combo.setCurrentIndex(index)
+            self.frame_buffer_combo.blockSignals(False)
+        self.frame_buffer_note.setText(self._buffer_text())
+
+    def _rates_text(self, displayed):
+        """Group every processing camera's rates for the status bar.
+
+        Args: displayed is the display rate text ("29.8 fps" or "frozen").
+        Returns: One line: per camera its camera, processed and capacity
+            rates and dropped frames, then the display rate.
+        """
+        parts = []
+        for channel in self.channels:
+            if channel.engine is None:
+                continue
+            status = channel.engine.status()
+            name = (channel.identity.short_name() if channel.identity is not None
+                    else channel.label)
+            rate = status.get("resulting_fps")
+            camera_rate = (f"{rate:.1f}" if rate else
+                           f"{channel.engine.settings().fps:.1f} sim" if channel.demo else "—")
+            parts.append(f"{name}: camera {camera_rate} · processed "
+                         f"{status.get('processed_fps') or 0.0:.1f} · capacity "
+                         f"{status.get('capacity_fps') or 0.0:.0f} fps · dropped "
+                         f"{status.get('dropped', 0)}")
+        return "   |   ".join(parts + [f"Displayed: {displayed}"])
 
     def _build_phase_controls(self, add, note, s):
         """Create the Phase shifting controls.
@@ -9314,14 +8910,6 @@ class MainWindow(QMainWindow):
         self.phase_settle.valueChanged.connect(
             lambda v: self.engine.update_settings(phase_settle_frames=int(v)))
         add(self.phase_settle, "Settle")
-        self.calibrate_phase_button = QPushButton("Calibrate phase step")
-        set_tooltip(self.calibrate_phase_button,
-            "Measure the phase step the piezo makes over five 5-step sets, with "
-            "the object still, then set the NI DAQ's voltage per step so that "
-            "each step is a quarter wave (90°). The new voltage is saved with "
-            "the DAQ settings and a new phase reference is taken.")
-        self.calibrate_phase_button.clicked.connect(self.calibrate_phase)
-        add(self.calibrate_phase_button)
         self.phase_state = QLabel()
         note(self.phase_state)
         self._show_phase_state()
@@ -9800,16 +9388,17 @@ class MainWindow(QMainWindow):
     def set_daq_drive(self, drive):
         """Follow what the NI DAQ outputs produce, for every demo camera.
 
-        Each camera follows the piezo driver it is paired to (Thor 1 when
-        nothing is paired).
+        The first camera follows Thor 1 and the second Thor 2 when Thor 2 is
+        driven (Thor 1 otherwise), as the two reference beams are wired.
 
         Args: drive is a daq.Drive (daq.Drive() when nothing is driven).
         Returns: None; every channel gets its driver's view of it (demo
             engines use it).
         """
         self.daq_drive = drive
-        for channel in self.channels:
-            channel.set_drive(daq.drive_for(drive, self._driver_of(channel)))
+        for position, channel in enumerate(self.channels):
+            index = 2 if position == 1 and drive.piezo2_mode else 1
+            channel.set_drive(daq.drive_for(drive, index))
         self._show_simulated_note()
 
     def _poll_status(self):
@@ -9821,10 +9410,13 @@ class MainWindow(QMainWindow):
         text = self.log.drain()
         if text:
             self.log_view.appendPlainText(text.rstrip("\n"))
-        self.poll_daq()  # the drive for demo cameras and the piezo for the Phase view
+        self.poll_daq()  # the drive for demo cameras and the piezos' state
         self._refresh_camera_entries()
         self._sync_mode_sets()
+        self._tick_rate()
         self._follow_frame_rate()
+        self.piezo_state.setText(self.piezo_text())
+        self.frame_buffer_note.setText(self._buffer_text())
         self._sync_step_monitor()
         self._show_piezo_debug()
         now = time.monotonic()
@@ -9842,6 +9434,14 @@ class MainWindow(QMainWindow):
         frozen = self.current.frozen
         displayed = "frozen" if frozen is not None else f"{self.display_fps:.1f} fps"
         self.speed_status.setText(f"{status['processing']}    Displayed: {displayed}")
+        # With several cameras, one readout groups every camera's rates.
+        several = sum(channel.engine is not None for channel in self.channels) > 1
+        if self.rates_status.isVisibleTo(self.status_strip) != several:
+            self.camera_fps_status.setVisible(not several)
+            self.speed_status.setVisible(not several)
+            self.rates_status.setVisible(several)
+        if several:
+            self.rates_status.setText(self._rates_text(displayed))
         packet = frozen if frozen is not None else self.engine.latest_packet()
         x, y = self.hover
         if packet is not None and 0 <= y < packet.image.shape[0] and \
@@ -10505,34 +10105,13 @@ class MainWindow(QMainWindow):
             channel.limits = payload
             if displayed:
                 self._apply_limits(payload)
+            top = self.rate_ceiling()
+            if self.shared_fps and top is not None and self.shared_fps > top:
+                self.set_shared_fps(top, f"{channel.label} reaches at most {top:.1f} fps")
         elif kind == "camera_settings":
             self._phone_settings_changed(channel, payload)
         elif kind == "noise_calibrated" and displayed:
             self.min_range.set_value(payload)
-        elif kind == "phase_calibrated":
-            degrees, volts, index = payload
-            self._save_piezo_step(volts, index)
-            stepper = self.phase_steppers.get(index)
-            if stepper is not None:
-                self.phase_steppers[index] = stepper.with_step(volts)
-                self._attach_steppers()
-            which = "" if index == 1 else " (Thor 2)"
-            self.statusBar().showMessage(
-                f"Phase step calibrated{which}: {degrees:.0f}° measured; now "
-                f"{volts:.4g} V per step.", PHASE_MESSAGE_MS)
-        elif kind == "phase_calibration_failed":
-            degrees, index = payload
-            which = "" if index == 1 else " (Thor 2)"
-            self.statusBar().showMessage(
-                f"Phase step calibration failed{which}: {degrees:.0f}° per step "
-                "measured (see the log).", PHASE_MESSAGE_MS)
-        elif kind == "phase_stopped":
-            index = self.stepper_claims.get(channel)
-            if index is not None:
-                self.phase_steppers[index] = None
-                self._attach_steppers()
-            self.statusBar().showMessage(f"{name}Phase view stopped: {payload}",
-                                         PHASE_MESSAGE_MS)
         elif kind == "record_off" and displayed:
             self.record_button.blockSignals(True)
             self.record_button.setChecked(False)
@@ -10545,7 +10124,6 @@ class MainWindow(QMainWindow):
             if displayed:
                 self._load_settings(channel.engine.settings(), channel.limits)
             self._set_demo(False)
-            self._attach_stepper(self.phase_stepper)
         elif kind == "switch_failed":
             QMessageBox.warning(self, "Camera unavailable",
                                 f"Could not start live capture: {payload}\n\n"
@@ -10703,6 +10281,12 @@ def run(force_demo=False, check_updates=True, demo_cameras=1, log_level=None,
         if not profiles.CAMERA_PROFILES:
             log.write("Saved camera profiles are off: every camera starts from its "
                       "defaults (Raw view, no averaging, no speckle filter, Fixed gain).")
+        # The frame-buffer size chosen by hand, kept between runs (Auto otherwise).
+        try:
+            camera.set_buffer_choice(QSettings("ESPI", "espi_live").value(
+                FRAME_BUFFER_KEY, camera.BUFFER_AUTO))
+        except ValueError:
+            camera.set_buffer_choice(camera.BUFFER_AUTO)
         if not force_demo:
             try:
                 channels = open_camera_channels(

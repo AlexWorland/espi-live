@@ -597,6 +597,7 @@ class Engine:
             "capacity_fps": 0.0,   # frames per second of processing time
             "resulting_fps": None,  # the camera's AcquisitionResultingFrameRate
             "dropped": 0,          # frames the camera's stream lost since it opened
+            "buffer_frames": 0,    # frames a FLIR camera's queue holds (0: no queue)
         }
         self._chain_restart = False  # worker only: a flush asks _loop to start over
         self._status_lock = threading.Lock()
@@ -605,7 +606,7 @@ class Engine:
         self.camera = None
         self.demo_source = None
         self.preview_timer = WindowsPreviewTimer()
-        self._stepper = None        # phase.PiezoStepper for the Phase view, or None
+        self._stepper = None        # piezo stepper (step_v, index, problems, move, phase) for the Phase view, or None
         self._phase = PhaseState()  # worker thread only
         self._phase_stepper = None  # the stepper the phase state was built for (worker)
         self._phase_problem = None  # the last stepper problem logged (worker)
@@ -693,7 +694,8 @@ class Engine:
         for warning in identity.warnings():
             self.log.warning(f"Camera note: {warning}")
         self.events.put(("camera_identity", identity))
-        self._set_status(demo=False, camera=session.describe(session.read_values()))
+        self._set_status(demo=False, camera=session.describe(session.read_values()),
+                         buffer_frames=getattr(session, "buffer_frames", 0))
         self.events.put(("camera_limits", session.limits()))
         if session.info.kind == "capture" and not identity.supported:
             self._report_camera(session)
@@ -824,7 +826,7 @@ class Engine:
         stepper (another device or step voltage) makes the next complete set
         the new phase reference.
 
-        Args: stepper is a phase.PiezoStepper, or None.
+        Args: stepper is a piezo stepper (step_v, index, problems, move, phase), or None.
         Returns: None.
         """
         self._stepper = stepper  # one reference assignment; the worker reads it
@@ -834,7 +836,7 @@ class Engine:
         """The piezo stepper the Phase view uses.
 
         Args: None.
-        Returns: A phase.PiezoStepper, or None.
+        Returns: A piezo stepper (step_v, index, problems, move, phase), or None.
         """
         return self._stepper
 
@@ -932,8 +934,9 @@ class Engine:
             record, camera_fps, processed_fps, capacity_fps (frames per
             second of processing time: what the worker could keep up with),
             resulting_fps (the camera's own rate, None until read or in dummy
-            mode) and dropped (frames the camera's stream lost or dropped since
-            it opened, because its queue was full or the link lost them).
+            mode), dropped (frames the camera's stream lost or dropped since
+            it opened, because its queue was full or the link lost them) and
+            buffer_frames (the frames a FLIR camera's queue holds, 0 otherwise).
         """
         with self._status_lock:
             return dict(self._status)
@@ -1483,7 +1486,7 @@ class Engine:
     def _finish_phase_calibration(self, stepper):
         """Report Calibrate phase step's result once enough sets are measured.
 
-        Args: stepper is the PiezoStepper the sets were taken with.
+        Args: stepper is the stepper the sets were taken with.
         Returns: None. Sends "phase_calibrated" ((degrees measured, new volts
             per step, the stepper's piezo driver index)) or
             "phase_calibration_failed" (degrees measured, the index).
@@ -1507,7 +1510,7 @@ class Engine:
     def _phase_failed(self, stepper, exc):
         """Stop phase stepping after the piezo could not be moved.
 
-        Args: stepper is the PiezoStepper that failed; exc is the
+        Args: stepper is the stepper that failed; exc is the
             PiezoMoveError.
         Returns: None; sends a "phase_stopped" event with the reason.
         """
