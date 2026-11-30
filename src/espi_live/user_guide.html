@@ -665,16 +665,14 @@ python -m espi_live</code></pre>
             628 Hz (0, 1) rings, 1000 Hz (1, 1) one nodal diameter, 1340 Hz
             (2, 1) a nodal cross, 1441 Hz (0, 2) a nodal circle, 1665 Hz (3, 1)
             six lobes, 1831 Hz (1, 2); higher modes need more volts. A
-            counter's square wave counts as its fundamental. The piezo's sine
-            (locked to the generator) modulates the reference beam and moves
-            the zero-order fringe.</li>
+            counter's square wave counts as its fundamental.</li>
         </ul>
-        <p>In every case the DAQ piezo moves the simulated reference mirror:
-          1500 nm per DAQ volt (a 100 nm/V stack behind a gain-15 amplifier),
-          so the default 0.05 V step shifts the reference phase by about 85°.
-          The exposure average is exact for any number of drive cycles per
-          exposure, and frames follow an ideal sensor clock at the requested
-          frame rate.</p>
+        <p>The DAQ piezos' 0–9.5 V triangle is not simulated: while
+          <strong>Piezo on</strong> is ticked, the simulated reference mirror
+          holds the triangle's centre, at 1500 nm per DAQ volt (a 100 nm/V
+          stack behind a gain-15 amplifier). The exposure average is exact for
+          any number of drive cycles per exposure, and frames follow an ideal
+          sensor clock at the requested frame rate.</p>
         <p><strong>Reference piezo (triangle, decorrelation)</strong> (a
           checkbox under the note; off by default) ramps the simulated
           reference mirror with a slow triangle wave, 1 Hz and 1.2 µm peak to
@@ -811,7 +809,7 @@ python -m espi_live</code></pre>
         <ul>
           <li><strong>Simple UI</strong> — on, only the basic controls are shown
             (views, Record AVI, Save frame, Set reference, Compare, Pixels, the
-            camera, Exposure and Gain); off, every control, section and toolbar button is shown.
+            camera, Exposure, Gain, Match rate and Piezo on); off, every control, section and toolbar button is shown.
             Switching changes only what is displayed: settings and the camera
             are untouched, and the choice is remembered for the next run.</li>
           <li><strong>View modes</strong> — <strong>Raw</strong>,
@@ -855,8 +853,9 @@ python -m espi_live</code></pre>
           frames; with <strong>Average N = 1</strong> Raw, Previous and
           Reference update at the same rate. With <strong>N &gt; 1</strong>
           (4 by default), Previous and Reference publish a new image only after
-          N frames. The <strong>Phase</strong> button appears once the NI DAQ's
-          piezo driver is assigned; see <a href="#phase">Phase view</a>.</p>
+          N frames. The <strong>Phase</strong> button shows only while a camera
+          is in the Phase view, so you can leave it; see
+          <a href="#phase">Phase view</a>.</p>
         <div class="card-grid">
           <div class="card">
             <h4>Raw</h4>
@@ -881,11 +880,9 @@ python -m espi_live</code></pre>
           </div>
           <div class="card">
             <h4>Phase</h4>
-            <p>Phase-shifting ESPI: the piezo steps the reference beam between
-              frames and each pixel's phase change since the phase reference is
-              shown, with its sign: mid-grey is no change, black to white one
-              fringe (2π). Needs the NI DAQ's piezo driver; the view starts by
-              itself once the piezo has been applied in the DAQ window.</p>
+            <p>Phase-shifting ESPI, with phase stepping off: the NI DAQ's
+              piezos only run the frame-rate triangle, so nothing steps the
+              reference beam for this view and it shows the camera frames.</p>
           </div>
         </div>
         <p>Changing the view mode clears any partial average. Switching
@@ -908,8 +905,46 @@ python -m espi_live</code></pre>
             brightens the image but also amplifies noise, so prefer more
             exposure when the specimen allows it. The default is 0 dB.</li>
           <li><strong>Requested FPS</strong> — the frame rate you ask the camera
-            for. The default is 30 fps. The camera may deliver less if exposure,
-            USB bandwidth or the camera's own limits prevent it.</li>
+            for. The default is 30 fps. FLIR cameras and dummy-mode cameras
+            share one frame rate: changing it here changes it for all of them,
+            and the NI DAQ's piezo triangles follow it. An analog capture
+            adapter or an iPhone keeps its own rate. The camera may deliver less
+            if exposure, USB bandwidth or the camera's own limits prevent it.</li>
+          <li><strong>Match rate</strong> — sets the shared frame rate to one
+            processing keeps up with. The FLIR and dummy-mode cameras run at the
+            highest rate they all reach for about 6.5 s (1.5 s to settle, then
+            5 s of measuring) while the app measures each camera's processing
+            capacity: the frames per second its processing time allows, not
+            counting the wait for the camera. Every one of those cameras, and the
+            piezo triangles, is then set to 90% of the slowest capacity, rounded
+            down to 0.1 fps and at most the slowest camera's maximum. It also
+            runs by itself a moment after the cameras start, and again when the
+            set of cameras changes; typing a rate during a match stops it.
+            Afterwards, a camera that processes below 98% of the rate for 3 s,
+            or whose stream drops frames, lowers the shared rate to 90% of what
+            it processes (of the current rate when it dropped frames), and the
+            log says so. Nothing raises the rate by itself: press Match rate or
+            type a higher value. The line under the button says the shared rate,
+            the cameras that share it and how it was chosen, for example
+            <code>Matched 13.0 fps (processing 14.5 fps, camera max 19.0)</code>.</li>
+          <li><strong>Piezo on</strong> — starts both reference piezos of the
+            NI DAQ at the frequency the shared frame rate needs or, unticked,
+            puts every piezo output at 0 V: the same switch as in the
+            <a href="#daq">NI DAQ window</a>. The line under it says what the
+            piezo outputs are doing.</li>
+          <li><strong>Frame buffer</strong> — how much memory each FLIR camera's
+            frame queue gets: <strong>Auto</strong> (the default), 4 GB, 2 GB,
+            1 GB or 512 MB. FLIR cameras queue their frames in the PC's memory
+            and hand them over oldest first, so frames are not dropped while
+            processing catches up. Auto picks the largest size whose total over
+            the connected FLIR cameras fits in half the memory free when the
+            first camera opens, and the log says what it chose
+            (<code>Frame buffers: …</code>). A size chosen by hand is kept
+            between runs and applies the next time a camera opens. While frames
+            wait in the queue the display can lag behind the camera. When Match
+            rate or an automatic lowering sets a new rate, each queue is emptied
+            of the frames taken at the old rate and the chain of successive
+            frames (Previous, averaging, peak hold) starts again.</li>
           <li><strong>Simulated object</strong> — demo cameras only: what the
             simulated drumhead does (Still, Slow deformation, Vibration or
             Follow DAQ; see <a href="#start-demo">demo mode</a>). Saved with
@@ -946,8 +981,11 @@ python -m espi_live</code></pre>
           exposures can stop the stream from keeping up.</p>
         <p>Each time the app opens the camera it writes Mono8, continuous
           acquisition, auto-exposure and auto-gain off, and the exposure, gain and
-          frame rate shown in the controls, and selects NewestOnly buffering. Settings made in SpinView
-          are replaced; set exposure, gain and frame rate in the app.</p>
+          frame rate shown in the controls, and sets up a FLIR camera's frame
+          queue: Spinnaker's OldestFirst buffer handling, sized by
+          <strong>Frame buffer</strong> (logged as <code>Frame buffer: N frames
+          (… MB), oldest first</code>). Settings made in SpinView are replaced;
+          set exposure, gain and frame rate in the app.</p>
         <h4>Rate limiting and the readout</h4>
         <p>Changes are sent to the camera at most about ten times per second, so
           dragging a slider stays smooth. The readout underneath the controls
@@ -1018,8 +1056,8 @@ python -m espi_live</code></pre>
           (N frames back) → noise threshold → beam brightness → outlier filter
           → average → speckle filter → noise floor → peak hold → fixed gain,
           stretch or local normalization → invert → brightness,
-          gain and contrast → gamma. Phase view: piezo phase steps → wrapped
-          phase → minus the reference phase → sine/cosine filter. The frame
+          gain and contrast → gamma. The Phase view shows the camera frames
+          while phase stepping is off (see <a href="#phase">Phase view</a>). The frame
           average and the noise floor run only when their checkboxes are on. With <strong>Gain before averaging</strong>, the fixed
           gain moves to just before the outlier filter. Raw skips difference
           processing and still applies noise reduction, display gamma and the
@@ -1047,8 +1085,7 @@ python -m espi_live</code></pre>
             time-averaged fringes. Rolling average does not apply; in Previous
             view Frames back counts averages; in Reference view, set Ref. frames
             to N or more so the reference is as quiet. On by default, with
-            Average N 4 and 16 reference frames. In the Phase view each phase
-            step averages N frames.</li>
+            Average N 4 and 16 reference frames.</li>
           <li><strong>Ref. frames</strong> — how many camera frames
             <kbd>F</kbd> (and the automatic reference) averages into the
             reference (1–60, default 16; 1 is one frame). A one-frame reference keeps that frame's sensor noise, and
@@ -1338,6 +1375,9 @@ python -m espi_live</code></pre>
             <code>Input: 3–41    Scaled: 0–255</code>. In Raw view it reads
             <code>Raw Mono8: no brightness scaling</code>. The range is
             measured after Stretch clip and before gamma.</li>
+          <li><strong>Camera rate</strong> — <code>Camera: 29.8 fps</code>, the
+            camera's resulting acquisition rate (marked simulated in demo
+            mode).</li>
           <li><strong>Processing and display rate</strong> —
             <code>Processed: 29.9 fps  Work: 4.2 ms/frame</code> followed by
             <code>Displayed: 29.8 fps</code>. <strong>Processed</strong> is
@@ -1349,6 +1389,16 @@ python -m espi_live</code></pre>
             the bottleneck. With <strong>N &gt; 1</strong> (and Rolling average
             off), Displayed is expected to be about Processed/N because a new
             image is published only after N frames.</li>
+          <li><strong>Several cameras</strong> — with more than one camera
+            running, one readout groups every camera in place of the two above:
+            <code>BFS-U3-63S4M-C: camera 13.0 · processed 13.0 · capacity 14 fps
+            · dropped 0</code> for each camera, then
+            <code>Displayed: 13.0 fps</code>. <strong>camera</strong> is its
+            resulting acquisition rate, <strong>processed</strong> the frames the
+            app processed per second, <strong>capacity</strong> how many it could
+            process per second (Match rate keeps the shared rate below it) and
+            <strong>dropped</strong> the frames its stream lost since it
+            opened.</li>
           <li><strong>Pixel readout</strong> — while the pointer is over the
             image: <code>x 412, y 208: 137</code>, the image coordinates and the
             0–255 sample used for display: after Stretch clip and scaling. With scaling off it is the raw
@@ -1402,11 +1452,12 @@ python -m espi_live</code></pre>
           <li><strong>Freeze display</strong> (<kbd>Space</kbd>) — hold the
             displayed image without saving it; the camera keeps running.</li>
           <li><strong>Piezo debug overlay</strong> — show the piezo's numbers
-            in a strip along the top of the image area: frames received per second, the triangle
-            applied and the frequency the formula gives, the phase step per
-            frame measured from the frames (with D2/D1, D1, the camera noise and
-            flicker) and what auto-tune is doing. On screen only: saved frames
-            and recordings never show it.</li>
+            in a strip along the top of the image area: the frame rate the
+            piezos follow (the shared rate, or the received rate when no camera
+            shares one), the triangle applied and the frequency the formula
+            gives, and the phase step per frame measured from the frames (with
+            D2/D1, D1 and flicker). On screen only: saved frames and recordings
+            never show it.</li>
           <li><strong>Split two streams</strong> — show two cameras side by
             side, each pane named with its camera; the left pane is the camera
             the controls edit. Needs two processing cameras,
@@ -1470,17 +1521,18 @@ python -m espi_live</code></pre>
         </ul>
         <p>Which camera the second pane or window shows follows the cameras:
             the first processing camera other than the displayed one. When
-            cameras open, close or switch, the second stream follows. In the
-            Phase view each camera can step its own piezo: pair Thor 1 and
-            Thor 2 to their cameras in the
-            <a href="#daq">NI DAQ window</a>.</p>
+            cameras open, close or switch, the second stream follows. Two FLIR
+            cameras run at one shared frame rate, so with
+            <strong>Piezo on</strong> Thor 1 and Thor 2 run one triangle at the
+            frequency that rate needs (see the
+            <a href="#daq">NI DAQ window</a>).</p>
       </section>
 
       <section id="devices-menu">
         <h3>Devices menu <a class="anchor" href="#devices-menu" aria-label="Link to Devices menu">#</a></h3>
         <ul>
           <li><strong>Frequency generator and piezo (NI DAQ)…</strong> — assign
-            an NI DAQ's outputs to the specimen drive and the reference piezo,
+            an NI DAQ's outputs to the specimen drive and the reference piezos,
             and run them; see
             <a href="#daq">Frequency generator and piezo (NI DAQ)</a>.</li>
         </ul>
@@ -1522,6 +1574,16 @@ python -m espi_live</code></pre>
           it on.</li>
         <li>Each row shows that camera's processed rate and
           <strong>REC</strong> while it records.</li>
+        <li>FLIR cameras and dummy-mode cameras share one frame rate:
+          <strong>Requested FPS</strong> sets it for all of them and
+          <strong>Match rate</strong> chooses one their processing keeps up
+          with (see <a href="#camera">Camera</a>). An analog capture adapter or
+          an iPhone keeps its own rate. In the <strong>Camera frame rate and
+          resolution</strong> dialog at startup the FLIR rows are linked:
+          changing one rate changes them all.</li>
+        <li>The status bar groups every running camera's rates in one readout:
+          camera, processed and capacity rates and dropped frames (see
+          <a href="#status-bar">Status bar</a>).</li>
         <li>Every camera has its own settings, reference, average, display
           options, freeze frame and Record state. Controls, the toolbar and
           shortcuts always act on the displayed camera.</li>
@@ -1533,8 +1595,8 @@ python -m espi_live</code></pre>
           in one camera turns only that camera off.</li>
       </ul>
       <p>Several 6.3 MP cameras streaming at once can exceed one USB 3
-        controller's bandwidth. Watch each row's frame rate; lower the frame
-        rate or use separate controllers if it drops. <code>--demo
+        controller's bandwidth. Watch each camera's rate and dropped frames;
+        lower the frame rate or use separate controllers if frames drop. <code>--demo
         --demo-cameras 3</code> simulates three cameras for trying this without
         hardware.</p>
       <p>See <a href="#op-cameras">Use several cameras</a> and
@@ -1546,7 +1608,9 @@ python -m espi_live</code></pre>
       <p>Every camera has its own <strong>profile</strong>: exposure, gain,
         frame rate, the view, and every processing and display control,
         including whether the <strong>LabVIEW flow</strong> is on. A change
-        made while one camera is displayed never reaches another camera.
+        made while one camera is displayed never reaches another camera,
+        except the frame rate that FLIR and dummy-mode cameras share (see
+        <a href="#several-cameras">Several cameras</a>).
         With several cameras, the Camera section starts with
         <strong>Settings of</strong> and the camera's name, so it is always
         clear whose settings you are editing; pick another camera under
@@ -1668,12 +1732,14 @@ python -m espi_live</code></pre>
     <section id="daq">
       <h2>Frequency generator and piezo (NI DAQ) <a class="anchor" href="#daq" aria-label="Link to Frequency generator and piezo">#</a></h2>
       <p><strong>Devices → Frequency generator and piezo (NI DAQ)…</strong>
-        drives two signals from an NI multifunction DAQ such as the
-        USB-6251: the <strong>frequency generator</strong>, which excites the
-        specimen through its shaker or PZT amplifier, and the <strong>piezo
-        driver</strong>, which sets the reference piezo through its amplifier.
-        Frames are not synchronised to the generator's drive; the piezo's
-        phase steps are, in the <a href="#phase">Phase view</a>.</p>
+        drives an NI multifunction DAQ such as the USB-6251: the
+        <strong>frequency generator</strong>, which excites the specimen
+        through its shaker or PZT amplifier, and two <strong>piezo
+        drivers</strong> (Thor 1 and Thor 2), each of which moves a reference
+        piezo through its amplifier. Frames are not synchronised to the
+        generator's drive. The piezos follow the camera frame rate instead:
+        their triangle moves the reference phase by the same step between
+        successive frames, which the Previous view needs for its fringes.</p>
       <ul>
         <li><strong>Device</strong> — the NI devices NI-DAQmx can see, plus a
           <strong>Simulated device (no hardware)</strong> for trying the
@@ -1687,90 +1753,59 @@ python -m espi_live</code></pre>
           USB-6251 BNC, PFI 0–7 have BNC sockets). Each of the two
           <strong>piezo drivers</strong> uses an analog output: Thor 1
           defaults to AO 1; assign Thor 2 to AO 0 when you use it. Choose
-          <strong>Off</strong> to
-          leave a role unassigned. Below the outputs, <strong>Thor 1 steps
-          camera</strong> and <strong>Thor 2 steps camera</strong> pair each
-          driver to a camera for the Phase view; "Follow the displayed
-          camera" (the default) keeps the one-camera behaviour, and two
-          drivers cannot take the same camera.</li>
+          <strong>Off</strong> to leave a role unassigned.</li>
         <li><strong>Frequency generator</strong> — <strong>Frequency</strong>,
           <strong>Amplitude</strong> (peak) and <strong>Offset</strong>. The
           line below says exactly what the device will produce: the sine is
           built from whole samples of a 20 MHz clock, so the frequency can be
-          a few parts per million off what you typed.</li>
-        <li><strong>Piezo drivers (Thor 1 and Thor 2)</strong> — each has the
-          same controls: <strong>Hold a voltage</strong>
-          (with <strong>Step −</strong> and <strong>Step +</strong> to move it
-          by a set amount, for manual phase steps), or <strong>Sine at the
-          generator's frequency</strong> with its own amplitude, centre voltage
-          and <strong>Phase</strong>. The sine shares the generator's clock, so
-          the phase between them is exact. Or <strong>Triangle at its own
-          frequency</strong>: a ramp from <strong>Bottom</strong> up to
-          <strong>Top</strong> and back, <strong>Frequency</strong> times a
-          second (0.01–1000 Hz), starting at the bottom. This is the slow ramp
-          a function generator used to feed the piezo amplifier; the line below
-          says the frequency the device really produces. Both analog outputs
-          share one sample clock, so a triangle needs the frequency generator
-          off or on a counter, and two triangles must agree on one frequency
-          (held levels and the Phase view's steps run independently). A second
-          driver's sine is possible only while the other driver is off, since
-          the generator needs an analog output too.
-          <p><strong>Follow the camera's frame rate</strong> sets the
-          triangle's frequency for you, so the reference phase moves by
+          a few parts per million off what you typed. While the piezos run,
+          the generator must be on a counter or off: their triangles and a
+          sine would share the one analog-output sample clock.</li>
+        <li><strong>Piezos (Thor 1 and Thor 2)</strong> — one
+          <strong>Piezo on</strong> checkbox for both drivers, the same one as
+          in the main window's <a href="#camera">Camera</a> section. Ticked,
+          every assigned driver runs a triangle from 0 V up to 9.5 V and back
+          (fixed: nothing above 9.5 V is ever sent), all at one
+          <strong>Frequency</strong> that the program works out from the
+          shared camera frame rate,
+          <code>frequency = phase per frame × frame rate ÷ (2 × 9.5 V × phase
+          per volt)</code>, with the phase per volt from Thor 1's scale
+          (Thor 2's when Thor 1 is unassigned). Unticked, every piezo output
+          is at 0 V. If no device is connected, ticking it connects the saved
+          one; when the piezos cannot start (for example when the rate would
+          need a frequency outside 0.01–1000 Hz) the window says why.
           <strong>Phase per frame</strong> (default 180°, half a wavelength of
-          path) from one frame to the next: the frame rate is the rate frames
-          really arrive from the camera that driver steps (the displayed one
-          when nothing is paired), and the frequency is set
-          again whenever that rate moves it by more than 3% (each change
-          restarts the triangle at its bottom). With <strong>Frames back</strong>
-          N in the Previous view, use 180° / N. <strong>Piezo scale</strong>
-          says where the piezo's phase per volt comes from:
-          <strong>Calibrated</strong> uses the voltage per 90° that
-          <strong>Calibrate phase step</strong> measured (run it once in the
-          Phase view; it includes the mirror angle and the piezo), giving
-          frequency = frame rate × volts per 90° ÷ (Top − Bottom).
-          <strong>Manual</strong> works it out from <strong>Piezo
-          travel</strong> (about 0.1 µm/V for a Thorlabs PE4),
-          <strong>Amplifier gain</strong> (15 for the MDT694A at 150 V) and
-          <strong>Mirror angle</strong> (the angle of incidence, 45° in the
-          lab) for the HeNe laser (632.8 nm). Both are approximate (an
-          open-loop piezo's travel varies with the span), so fine-tune
-          <strong>Phase per frame</strong> by eye. Calibrate phase step is
-          per driver: whichever camera is displayed measures its own Thor's
-          step.</p>
-          <p><strong>Auto-tune (experimental)</strong> tunes the applied
-          triangle's frequency from the camera frames instead, for a 180° step
-          per frame, where the Previous-view difference is strongest and
-          steadiest, and keeps it there. Apply a triangle with
-          <strong>Piezo on</strong> first, use the Previous view and keep the
-          object still. The piezo first holds still at the triangle's centre for
-          a few seconds to measure the camera noise; then it compares frames one
-          and two apart (at a 180° step, frames two apart match), finds which
-          side of 180° the step is on with a small trial change, jumps close,
-          and finishes with small steps. Each change restarts the triangle and
-          is logged. It stops by itself when the displayed camera changes, the
-          Phase view is chosen, new settings are applied or the outputs stop;
-          if it cannot find the step it goes back to the computed frequency and
-          says so. Turning it off keeps the tuned frequency.</p></li>
-        <li><strong>Safety limit</strong> — each role refuses any setting that
-          would go beyond this many volts. Set it to your amplifier's largest
-          safe input before switching anything on. The piezo driver never goes
-          below 0 V either: its amplifier, a Thorlabs MDT694A, takes 0–10 V on
-          its EXT INPUT, and a negative input would drive the piezo below 0 V.
-          For the MDT694A, set the piezo's limit to 10 V at most.</li>
+          path) is how far the reference phase moves from one frame to the
+          next; with <strong>Frames back</strong> N in the Previous view, use
+          180° / N. The frequency is set again whenever the frame rate moves
+          it by more than the <strong>Follow threshold</strong> (default 3%,
+          0.1–50%): each change restarts the triangles, so a higher threshold
+          restarts them less often and a lower one follows the rate more
+          closely.
+          <p>Each driver has its own <strong>Piezo scale</strong>, which says
+          where its phase per volt comes from. <strong>Manual</strong> (the
+          default) works it out from <strong>Piezo travel</strong> (about
+          0.1 µm/V for a Thorlabs PE4), <strong>Amplifier gain</strong> (15
+          for the MDT694A at 150 V) and <strong>Mirror angle</strong> (the
+          angle of incidence, 45° in the lab) for the HeNe laser (632.8 nm).
+          <strong>Calibrated</strong> uses a measured DAQ voltage per 90° that
+          you type in <strong>Volts per 90°</strong>. Under each driver the
+          window shows the phase per frame that driver gets. Both triangles
+          span the same 0–9.5 V, so when the two calibrations differ, Thor 2's
+          phase per frame differs from Thor 1's. Both scales are approximate
+          (an open-loop piezo's travel varies with the span), so fine-tune
+          <strong>Phase per frame</strong> by eye.</p></li>
+        <li><strong>Safety limit</strong> (frequency generator) — the
+          generator refuses any setting that would go beyond this many volts.
+          Set it to your amplifier's largest safe input before switching the
+          generator on. The piezo drivers have no limit to set: their
+          amplifier, a Thorlabs MDT694A, takes 0–10 V on its EXT INPUT, and a
+          negative input would drive the piezo below 0 V, so their triangle is
+          fixed at 0–9.5 V and nothing below 0 V or above 9.5 V is ever
+          sent.</li>
         <li><strong>Apply</strong> sends the settings; <strong>All outputs to
           0 V</strong> stops the generator and sets every assigned output to
           0 V. An assigned output that is switched off is held at 0 V.</li>
-        <li><strong>Safety checklist</strong> — the first <strong>Apply</strong>
-          that switches an output on for a real device asks you to tick off a
-          short checklist (the MDT694A's knob at zero, only the DAQ's cable on
-          its EXT INPUT, its OUTPUT never to the DAQ, the limits suit the
-          piezo, the generator's cable, someone watching). It lists only the
-          checks for the outputs you are switching on. Nothing is driven until
-          every box is ticked. Each output is allowed once per connection;
-          switching on another one, or moving one to another socket, asks
-          again. The simulated device never asks. The Phase view's piezo steps
-          wait for it too.</li>
         <li><strong>Self-checks</strong> — every output is set to 0 V when the
           device connects. While connected, ESPI live reads its own outputs back
           about once a second through the USB-6251's internal channels (no
@@ -1791,16 +1826,15 @@ python -m espi_live</code></pre>
         INPUT</strong> (0–10 V) and leave its <strong>OUTPUT</strong> on
         its piezo. For a second Thor — for example the front and the back
         of one sample, one camera each — connect <strong>AO 0</strong> to
-        the second MDT694A's <strong>EXT INPUT</strong> the same way, and
-        pair the drivers to their cameras under <strong>Assign
-        outputs</strong>. The frequency generator then needs a counter
-        output or must be off (there are only two analog outputs), and the
-        safety checklist is asked per driver. The MDT694A multiplies the
+        the second MDT694A's <strong>EXT INPUT</strong> the same way and
+        assign Thor 2 to it under <strong>Assign outputs</strong>. The
+        frequency generator then needs a counter output or must be off
+        (there are only two analog outputs). The MDT694A multiplies the
         input by 15 at its 150 V limit and
         adds the <strong>OUTPUT ADJ</strong> knob, so turn the knob to zero
-        unless you want an offset on top, and keep Top × 15 + the knob at or
-        below the limit lit on its front. Never connect an MDT694A's output
-        (up to 150 V) to the DAQ. <code>docs/notes/piezo-thorlabs-mdt694a-wiring.md</code>
+        unless you want an offset on top, and keep 9.5 V × 15 plus the knob
+        at or below the limit lit on its front. Never connect an MDT694A's
+        output (up to 150 V) to the DAQ. <code>docs/notes/piezo-thorlabs-mdt694a-wiring.md</code>
         in the source has the full instructions, with a wiring diagram for
         one and for two amplifiers.</p>
       <p>All volts are at the DAQ, before your amplifiers. The DAQ cannot
@@ -1817,70 +1851,48 @@ python -m espi_live</code></pre>
         frequency the device really produces.</p>
       <p><strong>Headless (no window).</strong> A batch run's config file can
         carry a <code>"daq"</code> block —
-        <code>{"daq": {"device": "Dev1", "settings": {…}, "arm": true,
-        "tune": true}}</code> — which connects, applies the settings with the
-        outputs switched off first (so the safety checklist can be recorded
-        for the sockets they use), arms it and switches the outputs on;
-        <code>"tune": true</code> also runs the experimental auto-tune. While
-        the run lasts, a <strong>Follow the camera's frame rate</strong>
-        triangle is kept at the frequency the frames need, and the tuner keeps
-        running, with no window. A block the device refuses stops the run with
-        its reason. With <code>--headless --control</code> the same block runs,
-        and the JSON commands can also do one at a time what the window does:
-        <code>daq_follow</code> (follow the frame rate now),
-        <code>piezo_tune</code> (start or stop the auto-tune, which reports
-        <code>{"event": "tune", …}</code> lines while it runs),
-        <code>phase_attach</code> plus <code>phase_calibrate</code> (measure
-        the piezo's phase step; the reply carries the step in degrees and the
-        volts per 90°), and <code>status</code>, whose reply carries
-        <code>"tuning"</code> while the auto-tune runs. Arming needs
-        <code>--daq-checklist-done</code> on the command line, the same as
-        <code>daq_arm</code>. Every way out sets the outputs to 0 V.</p>
+        <code>{"daq": {"device": "Dev1", "settings": {"piezo_on": true, …}}}</code>
+        — which connects and applies the settings, first with the outputs
+        switched off and then as given. With <code>"piezo_on": true</code>
+        every assigned driver runs the 0–9.5 V triangle at the frequency the
+        frame rate needs, kept there while the run lasts, with no window.
+        Headless runs have no Match rate: give the FLIR cameras one frame rate
+        in the config, and the triangles follow it. A block the device
+        refuses stops the run with its reason. The <code>"arm"</code> and
+        <code>"tune"</code> keys of older builds, and retired piezo settings
+        such as <code>piezo_mode</code> or <code>piezo_top_v</code>, are
+        ignored with a warning; <code>--daq-checklist-done</code> is still
+        accepted and does nothing. With <code>--headless --control</code> the
+        same block runs, and JSON commands on stdin do one at a time what the
+        window does: <code>status</code>, <code>daq_scan</code>,
+        <code>daq_connect</code>, <code>daq_apply</code>,
+        <code>daq_follow</code> (set the triangles' frequency from the frame
+        rate now), <code>daq_zero</code>, <code>daq_self_test</code>,
+        <code>piezo</code> (<code>{"on": true}</code> or <code>false</code>),
+        <code>set_rate</code> (<code>{"fps": …}</code> for every FLIR and
+        dummy-mode camera), <code>set_camera</code>, <code>save</code>,
+        <code>reference</code>, <code>wait</code> and <code>quit</code>. Every
+        way out sets the outputs to 0 V.</p>
     </section>
 
     <section id="phase">
       <h2>Phase view (phase-shifting ESPI) <a class="anchor" href="#phase" aria-label="Link to Phase view">#</a></h2>
       <p>Subtraction fringes are broken into speckle and lose the sign of the
-        change. The <strong>Phase</strong> view instead steps the reference
-        piezo through quarter-wave phase steps between frames, computes each
-        pixel's speckle phase and shows its change since the phase reference,
-        wrapped to one fringe: mid-grey is no change, black to white is 2π,
-        and the direction of the ramp shows which way the surface moved.</p>
-      <ul>
-        <li><strong>Starting it</strong> — assign the piezo driver in
-          <a href="#daq">the NI DAQ window</a> and press <strong>Apply</strong>.
-          From then on, whenever that device connects (at startup, or from the
-          window) the displayed camera switches to the Phase view and its
-          toolbar button appears. The piezo follows the displayed camera.
-          Opening the DAQ window alone never drives the piezo.</li>
-        <li><strong>Each step</strong> — the DAQ holds the piezo at the piezo
-          <strong>Voltage</strong> plus N × <strong>Step</strong>, then the next
-          <strong>Settle</strong> frames are dropped (they were exposed while
-          the piezo moved; one more after the return to step 0), then
-          Average N frames are averaged when Average camera frames is on.
-          Every level stays inside the piezo's safety limit.</li>
-        <li><strong>Phase steps</strong> — <strong>5-step (Hariharan)</strong>
-          (default) tolerates a step that is not exactly 90° and measures the
-          step it made, shown in the status bar; <strong>4-step</strong> is
-          faster but turns a wrong step into ripple.</li>
-        <li><strong>Phase filter</strong> (default 9 px) — smooths the phase
-          change as its sine and cosine, weighting strongly interfering
-          speckles, so it never blurs across the jump from white to black.</li>
-        <li><strong>Reference</strong> — the first complete set after the view
-          starts (or the piezo changes) is the phase reference;
-          <kbd>F</kbd> takes a new one. Keep the object still while it is
-          taken.</li>
-        <li><strong>Calibrate phase step</strong> — with the object still,
-          measures the step over five 5-step sets and sets the DAQ's step
-          voltage for 90°; the voltage is saved with the DAQ settings.</li>
-        <li><strong>Stopping</strong> — All outputs to 0 V, a DAQ error or a
-          disconnect stops the stepping; the view then shows the camera frame
-          and says what it needs.</li>
-        <li><strong>Dummy mode</strong> — with the simulated device, the
-          synthetic camera becomes a speckle interferometer that follows the
-          simulated piezo (72° per 0.05 V, so calibration has something to
-          correct) and a slowly growing dome.</li>
-      </ul>
+        change. Phase-shifting ESPI instead steps the reference piezo through
+        quarter-wave phase steps between frames, computes each pixel's speckle
+        phase and shows its change since a phase reference, wrapped to one
+        fringe, with the sign that says which way the surface moved.</p>
+      <div class="note">
+        <p><strong>Phase stepping is off.</strong> The NI DAQ's piezos only
+          run the frame-rate triangle (<strong>Piezo on</strong>, see
+          <a href="#daq">the NI DAQ window</a>), so nothing steps the piezo for
+          the Phase view and it shows the camera frames. The
+          <strong>Phase</strong> button on the toolbar shows only while a
+          camera is in this view, so you can leave it. <strong>Phase
+          steps</strong>, <strong>Phase filter</strong> and
+          <strong>Settle</strong> have no effect while stepping is off. For
+          fringes with the piezos running, use the Previous view.</p>
+      </div>
     </section>
 
     <section id="iphone">
@@ -1934,7 +1946,16 @@ python -m espi_live</code></pre>
             <tr><td>Gain</td><td>0 dB</td><td>0–30 dB, step 0.1</td>
               <td>Camera can reach 47.99 dB; not exposed in this UI.</td></tr>
             <tr><td>Requested FPS</td><td>30 fps</td><td>0–60 fps, step 0.1</td>
-              <td>Full-frame Mono8 camera rating is 59 fps.</td></tr>
+              <td>Full-frame Mono8 camera rating is 59 fps. Shared by FLIR and
+                dummy-mode cameras; Match rate changes it a moment after they
+                start.</td></tr>
+            <tr><td>Frame buffer</td><td>Auto</td>
+              <td>Auto / 4 GB / 2 GB / 1 GB / 512 MB</td>
+              <td>Per FLIR camera; Auto fits the total in half the free
+                memory.</td></tr>
+            <tr><td>Piezo on</td><td>Off</td><td>On / off</td>
+              <td>Both NI DAQ piezos: a 0–9.5 V triangle at the frame rate's
+                frequency.</td></tr>
             <tr><td>Noise reduction</td><td>0% (off)</td><td>0–95%, step 1%</td>
               <td>Applies in every view, Raw included.</td></tr>
             <tr><td>Single field</td><td>Off (interlaced only)</td>
@@ -1945,7 +1966,7 @@ python -m espi_live</code></pre>
             <tr><td>Reference piezo</td><td>Off (demo only)</td><td>On / off</td>
               <td>1 Hz triangle, 1.2 µm peak to peak on the reference mirror.</td></tr>
             <tr><td>Average N</td><td>1 (off)</td><td>1–60, step 1</td>
-              <td>Ignored in Raw view; per phase step in the Phase view.</td></tr>
+              <td>Ignored in Raw view.</td></tr>
             <tr><td>Rolling average</td><td>Off</td><td>On / off</td>
               <td>Updates every frame instead of one per N.</td></tr>
             <tr><td>Average camera frames, then subtract</td><td>On</td>
@@ -2008,15 +2029,16 @@ python -m espi_live</code></pre>
             <tr><td>Phase filter</td><td>9 px</td><td>0–31 px, step 1</td>
               <td>Sine/cosine filter on the phase change.</td></tr>
             <tr><td>Settle</td><td>2 frames</td><td>0–10 frames</td>
-              <td>Dropped after each piezo step.</td></tr>
+              <td>Phase view; no effect while phase stepping is off.</td></tr>
             <tr><td>Record AVI</td><td>Off</td><td>On / off</td>
               <td>Output capped at 30 fps, floor 1 fps.</td></tr>
           </tbody>
         </table>
       </div>
-      <p>A new camera starts at 8000 µs, 0 dB and 30 fps. Restarting a camera
-        applies the exposure, gain and frame rate saved in its controls;
-        settings made in SpinView are replaced.</p>
+      <p>A new camera starts at 8000 µs, 0 dB and 30 fps; FLIR and dummy-mode
+        cameras then move to the rate Match rate chooses a moment after they
+        start. Restarting a camera applies the exposure, gain and frame rate
+        saved in its controls; settings made in SpinView are replaced.</p>
     </section>
 
     <section id="operations">
@@ -2236,7 +2258,10 @@ python -m espi_live</code></pre>
             long as the experiment allows.</li>
           <li>Set <strong>Requested FPS</strong> to the rate you need. If the
             <strong>resulting</strong> rate is lower, the camera, exposure or
-            USB bandwidth is the limit.</li>
+            USB bandwidth is the limit. For FLIR and dummy-mode cameras this sets
+            the one rate they share (the piezo triangles follow it);
+            <strong>Match rate</strong> sets it back to what processing keeps up
+            with.</li>
           <li>Raise <strong>Noise reduction</strong> only as needed; it cleans
             sensor noise in every view but trails motion and weakens
             Previous-view fringes at high values.</li>
@@ -2306,9 +2331,11 @@ python -m espi_live</code></pre>
             controls, toolbar and shortcuts act on that camera.</li>
           <li>Leave <strong>Process</strong> checked on cameras that should
             keep acquiring, processing and recording in the background.</li>
-          <li>Watch each row's rate and <strong>REC</strong> marker. If rates
-            drop, lower the frame rate or move cameras to separate USB 3
-            controllers.</li>
+          <li>Watch each row's rate and <strong>REC</strong> marker, and each
+            camera's rates and dropped frames in the status bar. FLIR and
+            dummy-mode cameras share one frame rate, which Match rate sets a
+            moment after they start; if frames still drop, lower the frame rate
+            or move cameras to separate USB 3 controllers.</li>
           <li>Uncheck <strong>Process</strong> to stop a camera and release it;
             its settings are kept, but its reference and average start fresh
             when it runs again.</li>
@@ -2415,26 +2442,46 @@ PYTHONPATH=src python -m espi_live control log --lines 100        # the run log'
       <p>The NI DAQ has its own pair of endpoints, covering everything the
         <strong>Frequency generator and piezo (NI DAQ)</strong> window can do.
         <code>GET /daq</code> reports the connected device, the settings last
-        applied, the saved ones, the safety checklist's state, the cables the
-        settings need and what auto-tune is doing. <code>POST /daq</code> runs
-        an action: <code>{"action": "apply", "settings": {"piezo_on": true,
-        "piezo_mode": "triangle"}}</code> changes any <code>DaqSettings</code>
-        field and writes it to the device, and <code>scan</code>,
-        <code>connect</code>, <code>zero</code>, <code>self_test</code>,
-        <code>step</code> (hold the piezo at a level), <code>attach</code> and
-        <code>detach</code> (the Phase view's piezo), <code>checklist</code> and
-        <code>tune</code> cover the rest. The terminal client wraps them:
-        <code>control daq</code> shows the state and <code>control daq
-        scan|connect DEVICE|apply KEY=VALUE…|zero|self-test|step VOLTS|attach
-        [CAMERA]|detach|checklist|tune on|off</code> runs an action.</p>
+        applied, the saved ones, any problems, the cables the settings need
+        and the piezos: <code>"piezo"</code> carries <code>on</code>,
+        <code>text</code> (what the outputs are doing), the frame rate
+        <code>fps</code> they follow, <code>frequency_hz</code>,
+        <code>follow</code> (how the frequency was worked out) and the fixed
+        <code>floor_v</code> and <code>top_v</code>. <code>POST /daq</code>
+        runs an action: <code>{"action": "piezo", "on": true}</code> switches
+        both piezos on at the frequency the shared frame rate needs
+        (connecting the saved device first when none is connected) and
+        <code>"on": false</code> puts them at 0 V;
+        <code>{"action": "apply", "settings": {"piezo_follow_tolerance_pct":
+        5}}</code> changes any <code>DaqSettings</code> field and writes it to
+        the device; <code>scan</code>, <code>connect</code>,
+        <code>zero</code> and <code>self_test</code> cover the rest. The
+        terminal client wraps them: <code>control daq</code> shows the state
+        and <code>control daq scan|connect DEVICE|apply
+        KEY=VALUE…|zero|self-test|piezo on|off</code> runs an action.</p>
       <p>DAQ changes made through the API behave like ones made in the window:
         they are written to the run log marked <code>Control:</code>, the NI
         DAQ window's form follows the new values, and a demo camera's signal
-        follows the outputs. The safety checklist keeps its gate: an
-        <code>apply</code> that would drive a real device is refused until the
-        checklist has been ticked off for this connection — run the
-        <code>checklist</code> action to show it on the app's screen, tick it
-        there, and the settings apply.</p>
+        follows the outputs.</p>
+      <p>The shared frame rate and the frame buffers have a pair of their own.
+        <code>GET /acquisition</code> reports the shared rate, the ceiling
+        (the highest rate every synced camera reaches), Match rate's state,
+        the frame-buffer choice and the size in force, and for each camera its
+        requested, camera, processed and capacity rates, dropped frames and
+        queued frames. <code>POST /acquisition</code> runs
+        <code>{"action": "rate", "fps": 13}</code> (set the shared rate; the
+        piezo triangles follow it), <code>{"action": "match"}</code> (run
+        Match rate) or <code>{"action": "buffer", "size": "2GB"}</code>
+        (<code>auto</code>, <code>4GB</code>, <code>2GB</code>,
+        <code>1GB</code> or <code>512MB</code>; kept between runs and used
+        when a camera next opens). The terminal client:
+        <code>control acquisition</code> shows the state and
+        <code>control acquisition rate FPS|match|buffer SIZE</code> runs an
+        action. <code>GET /status</code> includes the same report as
+        <code>"acquisition"</code>, and a frame rate set for a FLIR or
+        dummy-mode camera through <code>POST /settings</code>
+        (<code>control set fps=15</code>) sets the shared rate for all of
+        them.</p>
       <p>The chosen port is written to
         <code>output/control.json</code> for the client to find; start the
         app with <code>--control-port N</code> to fix the port (useful with
@@ -2530,6 +2577,12 @@ PYTHONPATH=src python -m espi_live control log --lines 100        # the run log'
           the window or graphics system is the bottleneck; hide the log or
           reduce the window size. The CPU fallback is selected automatically
           when OpenGL 3.3 is unavailable; it is not a performance option.</p>
+        <p>FLIR cameras queue frames in their <strong>Frame buffer</strong>
+          while processing catches up, so the display can lag behind the
+          camera for a moment. A camera whose processing keeps falling behind,
+          or whose stream drops frames, lowers the shared frame rate by itself,
+          and the log says so; <strong>Match rate</strong> measures the rate
+          again.</p>
         <p>At full resolution the camera is rated 59 fps for Mono8 and the app
           caps the requested rate at 60 fps. At 8000 µs the exposure is not the
           limit; longer exposures can reduce the attainable rate. Use the
