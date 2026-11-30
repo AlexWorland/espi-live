@@ -19,6 +19,19 @@
 - Headless: `frame_buffer` config key; `piezo` and `set_rate` control commands; `daq_arm`, `piezo_step`, `piezo_tune` and the `phase_*` commands are gone; old configs' `arm`/`tune` keys and retired piezo settings are ignored with a warning, and `--daq-checklist-done` is accepted and ignored.
 - Defaults: cameras still start at the requested 30 fps (clamped to each camera), but the automatic match changes the rate a few seconds later; recordings follow the shared rate. Exposure, gain and recording behaviour are unchanged.
 
+## 2026-11-29 — A short README; maintainer details in docs/development.md
+
+### Previous state
+
+- `README.md` was 264 lines (about 72 KB). It mixed the overview with every control, the release process, updater internals, upload schedules and tokens, and the headless options.
+
+### Current state
+
+- `README.md` is a short overview: features, supported cameras, how to start, a mermaid architecture diagram with the processing order, what the program sends to GitHub, and where the rest of the documentation is.
+- The maintainer sections (running from source, tests, headless runs, the control API, releases, automatic updates, feature requests, logs and error reports, Open in Codex, the full layout, other variants) moved unchanged into the new `docs/development.md`, which adds a table of the repository secrets.
+- How to use the viewer is left to the user guide (**Help > User Guide**, F1), which already covered every control the README described.
+- Open in Codex now points Codex at the user guide for questions about features.
+
 ## 2026-11-29 — Python 3.12 on the camera PC, installed by the setup itself
 
 ### Previous state

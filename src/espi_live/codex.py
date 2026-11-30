@@ -47,8 +47,9 @@ changes reach it only after the developers review and release them.
 ## Answering questions
 
 - Answer from the code in this folder, not from general knowledge: read the
-  relevant files first. `README.md` describes the features, `AGENTS.md` maps
-  the code in `src/espi_live/`, and `docs/camera/` covers the camera.
+  relevant files first. `src/espi_live/user_guide.html` describes every
+  feature, `README.md` gives an overview, `AGENTS.md` maps the code in
+  `src/espi_live/`, and `docs/camera/` covers the camera.
 - Use plain language and short answers. Explain any technical term you need.
   Name the file a behavior comes from (for example `src/espi_live/engine.py`)
   so a developer can follow up, but don't paste long code unless asked.
