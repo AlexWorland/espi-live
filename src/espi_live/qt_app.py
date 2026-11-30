@@ -352,6 +352,14 @@ PIEZO_DEBUG_WINDOW_S = 2.0  # the overlay's step figures cover the last this man
 BOX_COLOR = QColor(255, 212, 0)
 BOX_EDGE = QColor(0, 0, 0, 200)
 BOX_MIN_SIZE = 8
+# The drawn region: a yellow outline and corner dots, each on a dark border
+# so they show on bright speckle as well as on black. Corner dots have this
+# radius in logical pixels; while drawing, the first corner (where the
+# outline closes) is REGION_FIRST_DOT.
+REGION_COLOR = QColor(255, 230, 0)
+REGION_EDGE = QColor(0, 0, 0, 200)
+REGION_DOT = 4
+REGION_FIRST_DOT = 6
 # A press that moves less than this many screen pixels is a click, not a pan.
 CLICK_SLOP = 4
 # The longest view hint the engine reports (the status bar measures it), and the
@@ -1166,6 +1174,7 @@ class ViewNavigation:
         self.box = None  # the outlined pixel square (left, top, right, bottom), or None
         self.polygon = ()  # committed region: normalized (x, y) vertices
         self.polygon_draft = None  # corners being drawn, or None when not drawing
+        self.cursor_point = None  # image point under the cursor while drawing
         self.setMouseTracking(True)
 
     def display_rect(self):
@@ -1278,6 +1287,7 @@ class ViewNavigation:
                 if 0 <= x < width and 0 <= y < height:
                     self.polygon_draft.append((min(x / max(1, width - 1), 1.0),
                                                min(y / max(1, height - 1), 1.0)))
+                    self.cursor_point = point
                     self.update()
                     self.cornerAdded.emit()
             self.setFocus()
@@ -1308,6 +1318,24 @@ class ViewNavigation:
         point = self.widget_to_image(event.position())
         if point is not None:
             self.hovered.emit(int(point[0]), int(point[1]))
+        if self.polygon_draft:  # the line from the last corner follows the cursor
+            self.cursor_point = point
+            self.update()
+
+    def keyPressEvent(self, event):
+        """Undo the last region corner with Backspace, Delete or Undo (Ctrl+Z).
+
+        Args: event is the Qt key event.
+        Returns: None; other keys, and every key while not drawing, go to
+            the widget as usual.
+        """
+        if self.polygon_draft is not None and (
+                event.key() in (Qt.Key_Backspace, Qt.Key_Delete) or
+                event.matches(QKeySequence.Undo)):
+            self.undo_corner()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def mouseReleaseEvent(self, event):
         """Finish panning, or report a click on the image.
@@ -1378,7 +1406,36 @@ class ViewNavigation:
         Returns: None.
         """
         self.polygon_draft = []
+        self.cursor_point = None
         self.update()
+
+    def undo_corner(self):
+        """Remove the last corner of the region being drawn.
+
+        Args: None.
+        Returns: True when a corner was removed (draftChanged is emitted);
+            False when not drawing or no corner is left.
+        """
+        if not self.polygon_draft:
+            return False
+        self.polygon_draft.pop()
+        self.update()
+        self.draftChanged.emit()
+        return True
+
+    def clear_corners(self):
+        """Remove every corner of the region being drawn, and keep drawing.
+
+        Args: None.
+        Returns: True when corners were removed (draftChanged is emitted);
+            False when not drawing or there were none.
+        """
+        if not self.polygon_draft:
+            return False
+        self.polygon_draft.clear()
+        self.update()
+        self.draftChanged.emit()
+        return True
 
     def finish_polygon(self):
         """Commit a nondegenerate region made with image clicks.
@@ -1395,35 +1452,63 @@ class ViewNavigation:
         return True
 
     def paint_polygon(self, painter):
-        """Draw the region or unfinished draft over the image.
+        """Draw the saved region, or the corners being drawn, over the image.
+
+        A saved region is a closed outline with a dot on each corner. While
+        drawing, every click shows as a dot (the first one larger: the
+        outline closes there), the corners are joined in click order, and
+        dashed lines show where the outline will close (from three corners)
+        and run from the last corner to the cursor.
 
         Args: painter is an active QPainter on this widget.
         Returns: None; the outline is never written to saved frames.
         """
-        points = self.polygon if self.polygon_draft is None else self.polygon_draft
+        drafting = self.polygon_draft is not None
+        points = self.polygon_draft if drafting else self.polygon
         rect = self.display_rect()
         if not points or rect is None:
             return
         x, y, _, _, scale = rect
         width, height = self.image_size
-        vertices = QPolygonF([QPointF(x + px * (width - 1) * scale,
-                                     y + py * (height - 1) * scale)
-                              for px, py in points])
-        painter.setPen(QPen(QColor(255, 230, 0), 2))
-        if self.polygon_draft is None and len(points) >= 3:
-            painter.drawPolygon(vertices)
-        else:
-            painter.drawPolyline(vertices)
-        for point in vertices:
-            painter.drawEllipse(point, 3, 3)
+        corners = [QPointF(x + px * (width - 1) * scale, y + py * (height - 1) * scale)
+                   for px, py in points]
+        vertices = QPolygonF(corners)
+        dashed = []
+        if drafting and len(corners) >= 3:
+            dashed.append((corners[-1], corners[0]))
+        if drafting and self.cursor_point is not None:
+            cursor_x, cursor_y = self.cursor_point
+            dashed.append((corners[-1], QPointF(x + cursor_x * scale, y + cursor_y * scale)))
+        painter.setBrush(Qt.NoBrush)
+        # A dark border under everything; the yellow dashes of the closing
+        # and cursor lines then alternate with it, unlike the solid path.
+        for color, line_width, style in ((REGION_EDGE, 4, Qt.SolidLine),
+                                         (REGION_COLOR, 2, Qt.DashLine)):
+            painter.setPen(QPen(color, line_width))
+            if drafting:
+                painter.drawPolyline(vertices)
+            else:
+                painter.drawPolygon(vertices)
+            painter.setPen(QPen(color, line_width, style))
+            for start, end in dashed:
+                painter.drawLine(start, end)
+        painter.setPen(QPen(REGION_EDGE, 1))
+        painter.setBrush(REGION_COLOR)
+        for index, point in enumerate(corners):
+            radius = (REGION_FIRST_DOT if drafting and index == 0 and len(corners) > 1
+                      else REGION_DOT)
+            painter.drawEllipse(point, radius, radius)
 
     def leaveEvent(self, event):
-        """Clear the pixel readout when the cursor leaves the image.
+        """Clear the pixel readout (and the line to the cursor) when it leaves.
 
         Args: event is the Qt leave event.
         Returns: None.
         """
         self.hovered.emit(-1, -1)
+        if self.cursor_point is not None:
+            self.cursor_point = None
+            self.update()
 
 
 class GLImageView(ViewNavigation, QOpenGLWidget):
@@ -1434,6 +1519,7 @@ class GLImageView(ViewNavigation, QOpenGLWidget):
     imageClicked = Signal(int, int)  # the image pixel clicked (not dragged)
     polygonChanged = Signal(object)  # a region finished with Apply
     cornerAdded = Signal()  # a region corner was clicked while drawing
+    draftChanged = Signal()  # corners were undone or cleared while drawing
 
     def __init__(self, parent=None):
         """Create the view; GL resources are made in initializeGL.
@@ -1577,7 +1663,7 @@ class GLImageView(ViewNavigation, QOpenGLWidget):
         gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         self.vao.release()
         self.program.release()
-        if self.box is not None:
+        if self.box is not None or self.polygon or self.polygon_draft:
             painter = QPainter(self)  # after the GL drawing, on top of it
             self.paint_box(painter)
             self.paint_polygon(painter)
@@ -1592,6 +1678,7 @@ class CpuImageView(ViewNavigation, QWidget):
     imageClicked = Signal(int, int)  # the image pixel clicked (not dragged)
     polygonChanged = Signal(object)  # a region finished with Apply
     cornerAdded = Signal()  # a region corner was clicked while drawing
+    draftChanged = Signal()  # corners were undone or cleared while drawing
 
     def __init__(self, parent=None):
         """Create the fallback view.
@@ -5256,12 +5343,14 @@ class MainWindow(QMainWindow):
         self.view.imageClicked.connect(self._image_clicked)
         self.view.polygonChanged.connect(self._polygon_changed)
         self.view.cornerAdded.connect(lambda: self._corner_added(self.view))
+        self.view.draftChanged.connect(self._draft_changed)
         # The second pane never changes which camera is displayed: a click on
         # it only adds a region corner while Draw region is on.
         self.second_view = GLImageView() if use_gl else CpuImageView()
         self.second_view.hovered.connect(self._set_hover)
         self.second_view.polygonChanged.connect(self._second_polygon_changed)
         self.second_view.cornerAdded.connect(lambda: self._corner_added(self.second_view))
+        self.second_view.draftChanged.connect(self._draft_changed)
         self.second_view.setVisible(False)
         # Small captions name each pane in split view (on screen only).
         self.view_caption = self._pane_caption()
@@ -6154,23 +6243,48 @@ class MainWindow(QMainWindow):
         heading("ESPI measurement")
         self._add_preset_buttons(add)
         region_controls = QWidget()
-        region_row = QHBoxLayout(region_controls)
-        region_row.setContentsMargins(0, 0, 0, 0)
+        region_rows = QVBoxLayout(region_controls)
+        region_rows.setContentsMargins(0, 0, 0, 0)
+        region_row, edit_row = QHBoxLayout(), QHBoxLayout()
+        region_rows.addLayout(region_row)
+        region_rows.addLayout(edit_row)
         self.region_draw = QPushButton("Draw region")
         self.region_draw.setCheckable(True)
         self.region_draw.setToolTip("Switch to Raw to see the whole sample. Click "
-                                    "around it, then press Apply. In split view, click "
+                                    "around it: each click drops a corner, joined to "
+                                    "the one before. Undo point (or Backspace) removes "
+                                    "the last corner, Clear points removes them all. "
+                                    "Press Apply: every processed view (Previous, "
+                                    "Reference, Phase, Raw difference) then works only "
+                                    "inside the region, and Auto stretch and Fixed gain "
+                                    "measure their levels there. In split view, click "
                                     "on either camera's pane: the region goes to that "
                                     "camera. Turn Draw off to cancel; zoom with the "
                                     "wheel and pan with right-drag.")
         self.region_draw.toggled.connect(self._polygon_drawing)
         self.region_apply = QPushButton("Apply")
         self.region_apply.setEnabled(False)
+        self.region_apply.setToolTip("Use the corners clicked (at least 3) as the "
+                                     "camera's region.")
         self.region_apply.clicked.connect(self._apply_polygon)
-        self.region_clear = QPushButton("Clear")
+        self.region_clear = QPushButton("Use full frame")
+        self.region_clear.setToolTip("Remove the drawn region: every view processes "
+                                     "the whole frame again. In split view this "
+                                     "clears both cameras' regions.")
         self.region_clear.clicked.connect(self._clear_polygon)
+        self.region_undo = QPushButton("Undo point")
+        self.region_undo.setToolTip("Remove the last corner clicked (Backspace or "
+                                    "Ctrl+Z on the image does the same).")
+        self.region_undo.clicked.connect(self._undo_corner)
+        self.region_clear_points = QPushButton("Clear points")
+        self.region_clear_points.setToolTip("Remove every corner clicked so far and "
+                                            "keep drawing. The saved region stays "
+                                            "until you Apply a new one.")
+        self.region_clear_points.clicked.connect(self._clear_corners)
         for button in (self.region_draw, self.region_apply, self.region_clear):
             region_row.addWidget(button)
+        for button in (self.region_undo, self.region_clear_points):
+            edit_row.addWidget(button)
         add(region_controls)
         self.region_note = QLabel()
         note(self.region_note)
@@ -8075,10 +8189,10 @@ class MainWindow(QMainWindow):
         Returns: None.
         """
         self.view.set_polygon(polygon)
-        self.region_note.setText("Region active for Previous/Reference" if polygon else
-                                 "Full frame (Previous/Reference)")
-        self.region_clear.setEnabled(bool(polygon))
+        self.region_note.setText("Region active in every processed view" if polygon else
+                                 "Full frame (no region)")
         self._show_second_polygon()
+        self._sync_region_buttons()
 
     def _split_second(self):
         """Find the camera the right-hand split pane shows.
@@ -8121,17 +8235,80 @@ class MainWindow(QMainWindow):
         Args: drawing is the Draw region button's checked state.
         Returns: None.
         """
-        self.region_apply.setEnabled(drawing)
         if drawing:
             self.view.start_polygon()
             if self._split_second() is not None:
                 self.second_view.start_polygon()
-                self.region_note.setText("Click at least 3 corners on either camera's "
-                                         "image, then Apply")
-            else:
-                self.region_note.setText("Click at least 3 corners on the image, then Apply")
+            self.region_note.setText(self._draft_note(self.view))
+            self._sync_region_buttons()
         else:
             self._show_polygon(self.engine.settings().polygon)
+
+    def _draft_view(self):
+        """Find the pane whose region is being drawn.
+
+        Args: None.
+        Returns: The right-hand pane while it holds corners, else the main view.
+        """
+        return self.second_view if self.second_view.polygon_draft else self.view
+
+    def _draft_note(self, view):
+        """Describe the region being drawn, for the note under the buttons.
+
+        Args: view is the pane being drawn on (self.view or self.second_view).
+        Returns: How to start while no corner is placed, else the corner count.
+        """
+        count = len(view.polygon_draft or ())
+        if count == 0:
+            if self._split_second() is not None:
+                return "Click at least 3 corners on either camera's image, then Apply"
+            return "Click at least 3 corners on the image, then Apply"
+        channel = self.current if view is self.view else self._split_second()
+        where = f"Region for {channel.label}: " if channel is not None else ""
+        return f"{where}{count} corner(s), Apply at 3+"
+
+    def _sync_region_buttons(self):
+        """Enable the region buttons that can act now.
+
+        Apply works while drawing; Undo point and Clear points need a corner
+        on the pane being drawn on; Use full frame needs a saved region on a
+        pane shown.
+
+        Args: None.
+        Returns: None.
+        """
+        drawing = self.region_draw.isChecked()
+        corners = drawing and bool(self._draft_view().polygon_draft)
+        self.region_apply.setEnabled(drawing)
+        self.region_undo.setEnabled(corners)
+        self.region_clear_points.setEnabled(corners)
+        self.region_clear.setEnabled(bool(self.view.polygon or self.second_view.polygon))
+
+    def _draft_changed(self):
+        """Show the corner count after a corner was added, undone or cleared.
+
+        Args: None.
+        Returns: None.
+        """
+        self.region_note.setText(self._draft_note(self._draft_view()))
+        self._sync_region_buttons()
+
+    def _undo_corner(self):
+        """Remove the last corner of the region being drawn (Undo point).
+
+        Args: None.
+        Returns: None.
+        """
+        self._draft_view().undo_corner()
+
+    def _clear_corners(self):
+        """Remove every corner being drawn on both panes and keep drawing.
+
+        Args: None.
+        Returns: None.
+        """
+        for view in (self.view, self.second_view):
+            view.clear_corners()
 
     def _corner_added(self, view):
         """Keep the region on one pane: restart the other pane's draft.
@@ -8142,10 +8319,7 @@ class MainWindow(QMainWindow):
         other = self.second_view if view is self.view else self.view
         if other.polygon_draft:
             other.start_polygon()
-        channel = self.current if view is self.view else self._split_second()
-        if channel is not None:
-            self.region_note.setText(f"Region for {channel.label}: "
-                                     f"{len(view.polygon_draft)} corner(s), Apply at 3+")
+        self._draft_changed()
 
     def _apply_polygon(self):
         """Finish the draft or explain why more corners are needed.
@@ -8153,8 +8327,7 @@ class MainWindow(QMainWindow):
         Args: None.
         Returns: None.
         """
-        view = self.second_view if self.second_view.polygon_draft else self.view
-        if not view.finish_polygon():
+        if not self._draft_view().finish_polygon():
             self.region_note.setText("Select at least 3 non-collinear corners")
 
     def _polygon_changed(self, polygon):
@@ -8168,12 +8341,19 @@ class MainWindow(QMainWindow):
         self._show_polygon(polygon)
 
     def _clear_polygon(self):
-        """Cancel drawing and restore full-frame measurement for this camera.
+        """Cancel drawing and go back to the full frame (Use full frame).
+
+        The displayed camera's region is removed, and in split view the
+        right-hand pane's camera's too, so no pane shown keeps one.
 
         Args: None.
         Returns: None.
         """
         self.engine.update_settings(polygon=())
+        channel = self._split_second()
+        if channel is not None and channel.engine.settings().polygon:
+            channel.engine.update_settings(polygon=())
+            self.log.write(f"Region cleared for {channel.label}.")
         self.region_draw.setChecked(False)
         self._show_polygon(())
 
