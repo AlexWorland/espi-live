@@ -10,7 +10,10 @@ System singleton through acquire_system()/release_system(), because
 System.ReleaseInstance() fails while any other camera is still referenced.
 """
 
+import ctypes
 import importlib
+import os
+import sys
 import threading
 from dataclasses import dataclass
 
@@ -32,6 +35,22 @@ CAMERA_RANGES = {
 STREAM_COUNTERS = ("StreamDeliveredFrameCount", "StreamLostFrameCount",
                    "StreamDroppedFrameCount", "StreamIncompleteFrameCount",
                    "StreamFailedBufferCount", "StreamBufferUnderrunCount")
+
+# Each FLIR camera queues its frames in host memory (Spinnaker's OldestFirst
+# buffer handling), so a slow moment in processing delays frames instead of
+# dropping them. Spinnaker allocates the whole queue when acquisition starts,
+# so its size is one of these fixed tiers per camera, chosen once at program
+# start (ensure_buffer_tier): the largest whose total over the FLIR cameras
+# fits in BUFFER_MEMORY_SHARE of the memory free at that moment.
+# The user can pick a tier by hand instead (saved by the front end and set
+# with set_buffer_choice before any camera opens).
+BUFFER_TIERS_MB = (4096, 2048, 1024, 512)
+BUFFER_MEMORY_SHARE = 0.5
+BUFFER_AUTO = "auto"
+MIN_FRAME_BUFFERS = 10
+_buffer_choice = BUFFER_AUTO  # BUFFER_AUTO or a tier in MB
+_buffer_tier_mb = None  # the tier in force (None: not chosen yet)
+_buffer_check = (0, 0)  # (FLIR cameras, free bytes) seen by the start check
 
 
 _system_lock = threading.Lock()
@@ -339,6 +358,210 @@ def read_int(nodemap, name):
         return 0
 
 
+def available_memory_bytes():
+    """Read how much physical memory is free now.
+
+    Args: None.
+    Returns: Bytes of free RAM (the total where the system only reports
+        that, as macOS does through sysconf), or 0 when it does not say.
+    """
+    try:
+        if sys.platform == "win32":
+            class MemoryStatus(ctypes.Structure):
+                """MEMORYSTATUSEX, for GlobalMemoryStatusEx."""
+
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                            ("total", ctypes.c_ulonglong), ("available", ctypes.c_ulonglong),
+                            ("total_page", ctypes.c_ulonglong),
+                            ("available_page", ctypes.c_ulonglong),
+                            ("total_virtual", ctypes.c_ulonglong),
+                            ("available_virtual", ctypes.c_ulonglong),
+                            ("available_extended", ctypes.c_ulonglong)]
+
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(MemoryStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.available)
+            return 0
+        pages = (os.sysconf("SC_AVPHYS_PAGES") if "SC_AVPHYS_PAGES" in os.sysconf_names
+                 else os.sysconf("SC_PHYS_PAGES"))
+        return int(os.sysconf("SC_PAGE_SIZE")) * int(pages)
+    except (AttributeError, OSError, ValueError):
+        return 0
+
+
+def parse_buffer_choice(value):
+    """Read a frame-buffer setting.
+
+    Args: value is BUFFER_AUTO, a tier in MB (4096 or "4096") or a size with
+        a unit ("4 GB", "512MB", "1gb").
+    Returns: BUFFER_AUTO or a tier from BUFFER_TIERS_MB. Raises ValueError
+        naming the choices for anything else.
+    """
+    text = str(value).strip().lower().replace(" ", "")
+    if text == BUFFER_AUTO:
+        return BUFFER_AUTO
+    scale = 1
+    for unit, factor in (("gb", 1024), ("g", 1024), ("mb", 1), ("m", 1)):
+        if text.endswith(unit):
+            text, scale = text[:-len(unit)], factor
+            break
+    try:
+        megabytes = round(float(text) * scale)
+    except ValueError:
+        megabytes = None
+    if megabytes not in BUFFER_TIERS_MB:
+        raise ValueError("frame buffer must be auto or one of "
+                         + ", ".join(tier_label(tier) for tier in BUFFER_TIERS_MB))
+    return megabytes
+
+
+def tier_label(tier_mb):
+    """Write a tier for people.
+
+    Args: tier_mb is a size in MB.
+    Returns: Text such as "4 GB" or "512 MB".
+    """
+    return f"{tier_mb // 1024} GB" if tier_mb >= 1024 else f"{tier_mb} MB"
+
+
+def auto_tier(cameras, available):
+    """Pick the tier the start check chooses for this memory.
+
+    Args: cameras is how many FLIR cameras share the memory (at least 1
+        counts); available is the free RAM in bytes.
+    Returns: The largest of BUFFER_TIERS_MB whose total over the cameras fits
+        in BUFFER_MEMORY_SHARE of the free RAM, else the smallest tier.
+    """
+    room = available * BUFFER_MEMORY_SHARE / max(1, int(cameras))
+    return next((tier for tier in BUFFER_TIERS_MB if tier * 2 ** 20 <= room),
+                BUFFER_TIERS_MB[-1])
+
+
+def set_buffer_choice(choice):
+    """Choose the frame-buffer size by hand, or go back to the start check.
+
+    The size applies to cameras opened afterwards: Spinnaker allocates a
+    camera's queue when it starts acquiring.
+
+    Args: choice is anything parse_buffer_choice accepts.
+    Returns: The tier in MB now in force for new cameras (for BUFFER_AUTO,
+        the start check's choice, or None before it has run).
+    """
+    global _buffer_choice, _buffer_tier_mb
+    _buffer_choice = parse_buffer_choice(choice)
+    if _buffer_choice != BUFFER_AUTO:
+        _buffer_tier_mb = _buffer_choice
+    elif _buffer_check[0]:
+        _buffer_tier_mb = auto_tier(*_buffer_check)
+    else:
+        _buffer_tier_mb = None
+    return _buffer_tier_mb
+
+
+def ensure_buffer_tier(log, cameras):
+    """Run the start check once: pick the frame-buffer tier and log it.
+
+    Args: log is an AppLog or PrefixedLog; cameras is how many FLIR cameras
+        are connected.
+    Returns: The tier in MB in force.
+    """
+    global _buffer_tier_mb, _buffer_check
+    if _buffer_tier_mb is None:
+        available = available_memory_bytes()
+        _buffer_check = (max(1, int(cameras)), available)
+        _buffer_tier_mb = (_buffer_choice if _buffer_choice != BUFFER_AUTO
+                           else auto_tier(*_buffer_check))
+        log.write(buffer_tier_text())
+    return _buffer_tier_mb
+
+
+def buffer_tier_mb():
+    """The frame-queue size new cameras get.
+
+    Args: None.
+    Returns: MB per FLIR camera (the smallest tier until the start check
+        has run).
+    """
+    return _buffer_tier_mb or BUFFER_TIERS_MB[-1]
+
+
+def buffer_status():
+    """Describe the frame-buffer setting, for the window and the control server.
+
+    Args: None.
+    Returns: A dict: choice (BUFFER_AUTO or MB), tier_mb (in force for new
+        cameras, None before the start check), auto_tier_mb (what the start
+        check picks, None before it ran), tiers_mb, cameras and free_bytes
+        (what the start check saw; 0 before it ran).
+    """
+    cameras, available = _buffer_check
+    return {"choice": _buffer_choice, "tier_mb": _buffer_tier_mb,
+            "auto_tier_mb": auto_tier(cameras, available) if cameras else None,
+            "tiers_mb": list(BUFFER_TIERS_MB), "cameras": cameras,
+            "free_bytes": available}
+
+
+def buffer_tier_text():
+    """Describe the frame-buffer choice for the log and the window.
+
+    Args: None.
+    Returns: One sentence.
+    """
+    cameras, available = _buffer_check
+    how = ("set by hand" if _buffer_choice != BUFFER_AUTO else
+           f"auto: {cameras} FLIR camera{'' if cameras == 1 else 's'}, "
+           + (f"{available / 2 ** 30:.1f} GB free at start" if available > 0
+              else "free memory unknown"))
+    return (f"Frame buffers: {tier_label(buffer_tier_mb())} per FLIR camera ({how}); "
+            "frames wait there, oldest first, while processing catches up.")
+
+def buffer_count(frame_bytes, maximum, budget):
+    """Choose how many frames a camera's queue holds.
+
+    Args: frame_bytes is one frame's size (0 when unknown); maximum is the
+        largest count the camera's stream accepts (0 when unknown); budget is
+        the bytes the queue may use (a buffer tier).
+    Returns: The count: the budget in whole frames, at least
+        MIN_FRAME_BUFFERS and at most maximum.
+    """
+    frames = budget // frame_bytes if frame_bytes > 0 else MIN_FRAME_BUFFERS
+    frames = max(MIN_FRAME_BUFFERS, int(frames))
+    return min(frames, int(maximum)) if maximum > 0 else frames
+
+
+def configure_buffers(log, stream, frame_bytes, budget):
+    """Queue frames oldest first in a host buffer sized to a memory budget.
+
+    Call it before BeginAcquisition: Spinnaker allocates the buffers when
+    acquisition starts. With OldestFirst, GetNextImage hands over every frame
+    in order; a frame is lost only when the whole queue is full (the stream's
+    StreamDroppedFrameCount then rises).
+
+    Args: log is an AppLog or PrefixedLog; stream is the camera's
+        transport-layer stream node map; frame_bytes is one frame's size;
+        budget is the bytes the queue may use.
+    Returns: The frame count in force (0 when the camera's stream does not
+        say).
+    """
+    try:
+        set_enum(stream, "StreamBufferCountMode", "Manual")
+        node = PySpin.CIntegerPtr(stream.GetNode("StreamBufferCountManual"))
+        maximum = int(node.GetMax()) if PySpin.IsReadable(node) else 0
+        wanted = buffer_count(frame_bytes, maximum, budget)
+        if not set_int(stream, "StreamBufferCountManual", wanted):
+            log.warning("Camera setting unavailable or read-only: StreamBufferCountManual")
+    except PySpin.SpinnakerException as exc:
+        log.warning(f"Could not size the frame buffer: {exc}")
+    try_setting(log, stream, set_enum, "StreamBufferHandlingMode", "OldestFirst")
+    frames = read_int(stream, "StreamBufferCountManual")
+    if frames:
+        size = frames * frame_bytes / 2 ** 20 if frame_bytes > 0 else 0
+        log.write(f"Frame buffer: {frames} frames"
+                  + (f" ({size:,.0f} MB)" if size else "") + ", oldest first")
+    return frames
+
+
 def read_identity(cam):
     """Ask an initialized camera what model it is.
 
@@ -370,14 +593,17 @@ def read_identity(cam):
         height=read_int(device, "SensorHeight") or read_int(device, "HeightMax"))
 
 
-def configure_camera(cam, log, exposure_us=8000.0, gain_db=0.0, fps=30.0, binning=1):
-    """Configure Mono8 continuous preview at a starting exposure, gain and rate.
+def configure_camera(cam, log, exposure_us=8000.0, gain_db=0.0, fps=30.0, binning=1,
+                     buffer_budget=None):
+    """Configure Mono8 continuous acquisition at a starting exposure, gain and rate.
 
     Args: cam is an initialized PySpin camera; log reports unsupported writes;
         exposure_us, gain_db and fps are written to ExposureTime, Gain and
         AcquisitionFrameRate. Omitted, they are the viewer defaults
         (8000 µs, 0 dB, 30 fps). binning is the resolution choice (1 = full
-        sensor; 2 or 4 bin the sensor, see apply_binning).
+        sensor; 2 or 4 bin the sensor, see apply_binning). buffer_budget is
+        the bytes this camera's frame queue may use (None: the tier chosen at
+        program start, buffer_tier_mb()).
     Returns: The camera's GenICam node map.
     """
     nodemap = cam.GetNodeMap()
@@ -394,8 +620,9 @@ def configure_camera(cam, log, exposure_us=8000.0, gain_db=0.0, fps=30.0, binnin
     try_setting(log, nodemap, set_float, "Gain", gain_db)
     try_setting(log, nodemap, set_bool, "AcquisitionFrameRateEnable", True)
     try_setting(log, nodemap, set_float, "AcquisitionFrameRate", fps)
-    try_setting(log, cam.GetTLStreamNodeMap(), set_enum,
-                "StreamBufferHandlingMode", "NewestOnly")
+    frame_bytes = read_int(nodemap, "PayloadSize") or width * height
+    configure_buffers(log, cam.GetTLStreamNodeMap(), frame_bytes,
+                      buffer_tier_mb() * 2 ** 20 if buffer_budget is None else buffer_budget)
     return nodemap
 
 
@@ -429,6 +656,7 @@ class CameraSession:
         self.identity = CameraIdentity()
         self.initialized = False
         self.acquiring = False
+        self.buffer_frames = 0  # frames the Spinnaker queue holds, after open
 
     def open(self):
         """Detect, initialize, configure, and start the selected FLIR camera.
@@ -452,12 +680,16 @@ class CameraSession:
                     break
             else:
                 raise RuntimeError(f"Camera {self.serial} is no longer connected.")
+            ensure_buffer_tier(self.log, self.cam_list.GetSize())  # once per program
             self.cam.Init()
             self.initialized = True
             self.identity = read_identity(self.cam)
             self.nodemap = configure_camera(
                 self.cam, self.log, self.exposure_us, self.gain_db, self.fps,
                 self.binning)
+            self.buffer_frames = (read_int(self.cam.GetTLStreamNodeMap(),
+                                           "StreamBufferCountManual")
+                                  or MIN_FRAME_BUFFERS)
             self.cam.BeginAcquisition()
             self.acquiring = True
         except Exception:
@@ -482,6 +714,27 @@ class CameraSession:
             return image.GetNDArray().copy(), "ok"
         finally:
             image.Release()
+
+    def flush(self):
+        """Throw away the frames waiting in the camera's queue.
+
+        Used after the frame rate changes: the queued frames were taken at
+        the old rate, so the chain of successive frames starts again.
+
+        Args: None.
+        Returns: How many queued frames were discarded.
+        """
+        discarded = 0
+        for _ in range(self.buffer_frames + 1):
+            try:
+                image = self.cam.GetNextImage(1)
+            except PySpin.SpinnakerException:
+                break  # the queue is empty
+            try:
+                discarded += 1
+            finally:
+                image.Release()
+        return discarded
 
     def set_float(self, name, value):
         """Write a clamped float setting, enabling frame-rate control if needed.

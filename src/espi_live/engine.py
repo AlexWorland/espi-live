@@ -11,7 +11,11 @@ The engine knows nothing about any GUI toolkit. A front end:
 4. calls stop() and wait() at shutdown.
 
 The worker publishes the newest FramePacket and drops older ones, so a slow
-display never delays acquisition (the camera also uses NewestOnly buffering).
+display never delays acquisition. A FLIR camera queues its frames oldest
+first (camera.configure_buffers), so the worker processes every frame in
+order; status() reports the processing capacity and the frames the camera's
+stream lost, so the front end can keep the frame rate where processing keeps
+up (rate_sync).
 
 With several cameras, each one gets its own Engine (see channels.py), so each
 has its own settings, reference frame, averaging and recording.
@@ -590,14 +594,19 @@ class Engine:
             "processing": "Processing: —", "record": "Recording: off",
             "camera_fps": "Camera: — fps",
             "processed_fps": 0.0,
+            "capacity_fps": 0.0,   # frames per second of processing time
+            "resulting_fps": None,  # the camera's AcquisitionResultingFrameRate
+            "dropped": 0,          # frames the camera's stream lost since it opened
+            "buffer_frames": 0,    # frames a FLIR camera's queue holds (0: no queue)
         }
+        self._chain_restart = False  # worker only: a flush asks _loop to start over
         self._status_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
         self.camera = None
         self.demo_source = None
         self.preview_timer = WindowsPreviewTimer()
-        self._stepper = None        # phase.PiezoStepper for the Phase view, or None
+        self._stepper = None        # piezo stepper (step_v, index, problems, move, phase) for the Phase view, or None
         self._phase = PhaseState()  # worker thread only
         self._phase_stepper = None  # the stepper the phase state was built for (worker)
         self._phase_problem = None  # the last stepper problem logged (worker)
@@ -685,7 +694,8 @@ class Engine:
         for warning in identity.warnings():
             self.log.warning(f"Camera note: {warning}")
         self.events.put(("camera_identity", identity))
-        self._set_status(demo=False, camera=session.describe(session.read_values()))
+        self._set_status(demo=False, camera=session.describe(session.read_values()),
+                         buffer_frames=getattr(session, "buffer_frames", 0))
         self.events.put(("camera_limits", session.limits()))
         if session.info.kind == "capture" and not identity.supported:
             self._report_camera(session)
@@ -789,7 +799,10 @@ class Engine:
             max_send_fps or refocus, sent to a source that takes them, the
             iPhone; ignored by other cameras) or "drive" (payload drive, a
             daq.Drive: what the DAQ outputs produce, for the simulated
-            drumhead in demo mode; ignored by cameras).
+            drumhead in demo mode; ignored by cameras) or "flush" (throw away
+            the frames queued in a FLIR camera's buffer and start the chain of
+            successive frames again: previous frame, averages, peak hold and
+            the Phase set; sent after the frame rate changes).
         Returns: None.
         """
         if action in ("save", "save_compare"):
@@ -813,7 +826,7 @@ class Engine:
         stepper (another device or step voltage) makes the next complete set
         the new phase reference.
 
-        Args: stepper is a phase.PiezoStepper, or None.
+        Args: stepper is a piezo stepper (step_v, index, problems, move, phase), or None.
         Returns: None.
         """
         self._stepper = stepper  # one reference assignment; the worker reads it
@@ -823,7 +836,7 @@ class Engine:
         """The piezo stepper the Phase view uses.
 
         Args: None.
-        Returns: A phase.PiezoStepper, or None.
+        Returns: A piezo stepper (step_v, index, problems, move, phase), or None.
         """
         return self._stepper
 
@@ -918,7 +931,12 @@ class Engine:
 
         Args: None.
         Returns: A dict with keys demo, camera, range, hint, processing,
-            record, camera_fps and processed_fps.
+            record, camera_fps, processed_fps, capacity_fps (frames per
+            second of processing time: what the worker could keep up with),
+            resulting_fps (the camera's own rate, None until read or in dummy
+            mode), dropped (frames the camera's stream lost or dropped since
+            it opened, because its queue was full or the link lost them) and
+            buffer_frames (the frames a FLIR camera's queue holds, 0 otherwise).
         """
         with self._status_lock:
             return dict(self._status)
@@ -1030,6 +1048,8 @@ class Engine:
         window_start = time.monotonic()
         window_frames = 0
         window_work = 0.0
+        window_process = 0.0  # processing time only, without waiting for the camera
+        stream_base = None  # the stream's lost + dropped count when first read
         last_timing_log = 0.0
         sequence = 0
         frame = None
@@ -1054,6 +1074,11 @@ class Engine:
         while not self._stop.is_set():
             s = self.settings()
             self._reap_recorders()
+            if self._chain_restart:  # after a flush: successive frames start again
+                self._chain_restart = False
+                raw_previous = None
+                ranges.reset()
+                peaks.reset()
             phase_view = s.mode == "Phase" and not s.raw_difference
             signature = ((RAW_DIFFERENCE, 1, False) if s.raw_difference else
                          ("Phase", phase_frames_per_image(s), False) if phase_view else
@@ -1149,6 +1174,9 @@ class Engine:
                     processor, frame = self._handle_actions(processor, None)
                     continue
                 frame = grabbed
+            # Processing time runs from here (dummy mode: from work_started,
+            # since making the synthetic frame is the worker's own work).
+            process_started = work_started if self.demo else time.monotonic()
             if frame.ndim != 2 or frame.dtype not in (np.uint8, DEEP_DTYPE):
                 raise RuntimeError("Expected a Mono8 image (or a deep float32 one); "
                                    "check camera PixelFormat.")
@@ -1193,11 +1221,18 @@ class Engine:
                     changed = take() if take is not None else None
                     if changed:  # set on the phone itself, or clamped by it
                         self.events.put(("camera_settings", changed))
-                    counters.update(self.camera.read_stream_counters(), context)
+                    stream = self.camera.read_stream_counters()
+                    counters.update(stream, context)
+                    lost = (stream.get("StreamDroppedFrameCount", 0)
+                            + stream.get("StreamLostFrameCount", 0))
+                    if stream_base is None and stream:
+                        stream_base = lost
                     self._set_status(
                         camera=self.camera.describe(values),
                         camera_fps=("Camera: n/a" if resulting_fps is None else
-                                    f"Camera: {resulting_fps:.1f} fps"))
+                                    f"Camera: {resulting_fps:.1f} fps"),
+                        resulting_fps=resulting_fps,
+                        dropped=max(0, lost - stream_base) if stream_base is not None else 0)
                     last_readback = now
                 if (now - last_setting_time >= SETTING_INTERVAL_S and
                         (s.exposure_us, s.gain_db, s.fps) !=
@@ -1346,6 +1381,7 @@ class Engine:
                 last_compare = now  # the average is still filling
             window_frames += 1
             window_work += time.monotonic() - work_started
+            window_process += time.monotonic() - process_started
 
             elapsed = time.monotonic() - window_start
             if elapsed >= 1.0:
@@ -1355,6 +1391,7 @@ class Engine:
                               f"Work: {1000 * window_work / max(1, window_frames):.1f}"
                               " ms/frame")
                 self._set_status(processed_fps=window_frames / elapsed,
+                                 capacity_fps=window_frames / max(window_process, 1e-6),
                                  processing=processing)
                 if time.monotonic() - last_timing_log >= TIMING_LOG_INTERVAL_S:
                     self.log.debug(f"Frame timing: {processing}")
@@ -1362,6 +1399,7 @@ class Engine:
                 window_start = time.monotonic()
                 window_frames = 0
                 window_work = 0.0
+                window_process = 0.0
 
             processor, frame = self._handle_actions(processor, frame)
             if self.demo:  # pace synthetic video; the camera paces itself
@@ -1448,7 +1486,7 @@ class Engine:
     def _finish_phase_calibration(self, stepper):
         """Report Calibrate phase step's result once enough sets are measured.
 
-        Args: stepper is the PiezoStepper the sets were taken with.
+        Args: stepper is the stepper the sets were taken with.
         Returns: None. Sends "phase_calibrated" ((degrees measured, new volts
             per step, the stepper's piezo driver index)) or
             "phase_calibration_failed" (degrees measured, the index).
@@ -1472,7 +1510,7 @@ class Engine:
     def _phase_failed(self, stepper, exc):
         """Stop phase stepping after the piezo could not be moved.
 
-        Args: stepper is the PiezoStepper that failed; exc is the
+        Args: stepper is the stepper that failed; exc is the
             PiezoMoveError.
         Returns: None; sends a "phase_stopped" event with the reason.
         """
@@ -1491,7 +1529,7 @@ class Engine:
         if s.mode != "Phase" or s.raw_difference:
             return None
         if self._stepper is None:
-            return "Phase view needs the piezo: open Devices > NI DAQ"
+            return "Phase view has no piezo steps: the piezo runs its triangle"
         if self._phase_problem is not None:
             return "Phase view: the piezo steps need attention (see the log)"
         calibration = self._phase.calibration
@@ -1944,8 +1982,9 @@ class Engine:
                                "steps becomes the reference.")
             elif action == "calibrate_phase":
                 if self._stepper is None:
-                    self.log.warning("Calibrate phase step needs the piezo: connect "
-                                     "the NI DAQ and assign the piezo driver.")
+                    self.log.warning("Calibrate phase step needs piezo phase steps, "
+                                     "which the NI DAQ no longer drives: its piezos "
+                                     "run the frame-rate triangle.")
                 else:
                     self._phase.start_calibration()
                     self._phase.restart()
@@ -1972,6 +2011,17 @@ class Engine:
                 self._camera_command(payload)
             elif action == "drive" and self.demo:
                 self.demo_source.set_drive(payload["drive"])
+            elif action == "flush":
+                flush = getattr(self.camera, "flush", None)
+                discarded = flush() if flush is not None and not self.demo else 0
+                processor.reset_previous()
+                processor.reset_avg()
+                processor.reset_frame_average()
+                self._phase.restart()
+                self._chain_restart = True
+                if discarded:
+                    self.log.write(f"Frame buffer: {discarded} queued frames from the old "
+                                   "frame rate discarded; the frame chain starts again.")
 
     def _camera_command(self, fields):
         """Send phone-only settings to a source that takes them.

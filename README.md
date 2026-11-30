@@ -6,11 +6,11 @@ A live viewer for ESPI (electronic speckle pattern interferometry). It shows a c
 
 ## Features
 
-- **Views:** Raw (camera pixels), Previous (frame-to-frame change), Reference (change since a captured frame) and Phase (phase-shifting ESPI with a piezo).
+- **Views:** Raw (camera pixels), Previous (frame-to-frame change), Reference (change since a captured frame) and Phase (phase-shifting ESPI; it shows camera frames at present, since the piezos only run the frame-rate triangle).
 - **Fringe processing:** averaging, noise reduction, speckle and outlier filters, fixed gain or auto stretch, and peak hold for vibration. One-click presets (Live preview, Measurement, Peak hold) and a LabVIEW ESPI 1.5 flow toggle give a starting point.
 - **Capture:** save the displayed frame as a PNG with a title and notes, or record AVI. Saved files match the screen.
-- **Several cameras:** process them at once, each with its own settings, show two side by side, and save settings as named presets.
-- **NI DAQ outputs:** a frequency generator for the specimen and a reference-piezo driver, with phase-step calibration.
+- **Several cameras:** process them at once, each with its own settings, show two side by side, and save settings as named presets. FLIR cameras share one frame rate, matched to what processing keeps up with (**Match rate**), and queue their frames in a fixed-size buffer (4 GB to 512 MB each) so none is dropped; the status bar shows every camera's rates.
+- **NI DAQ outputs:** a frequency generator for the specimen and two reference-piezo drivers with one **Piezo on** switch: 0–9.5 V triangles at the frequency the shared frame rate needs, so successive frames are 180° apart.
 - **Demo mode:** with no camera, a simulated interferometer (a drumhead) runs every processing step. It is marked **DUMMY MODE ACTIVE** on screen and in every saved file.
 - **Automation:** a local HTTP API and `control` command for the running app, plus windowless batch and scripted runs.
 - **Built-in maintenance:** prebuilt copies update themselves, and the app can file feature requests, report errors and open its own source code in Codex.
@@ -50,6 +50,7 @@ flowchart LR
     end
 
     subgraph channel["One Channel per camera · channels.py"]
+        queue["Frame queue, oldest first<br/>camera.py · 4 GB to 512 MB"]
         engine["Engine worker thread<br/>engine.py"]
         proc["ESPI processing<br/>processing.py · phase.py"]
         packet["FramePacket<br/>newest wins"]
@@ -72,7 +73,7 @@ flowchart LR
         private["Private repositories<br/>run logs, captures"]
     end
 
-    sources -->|frames| engine
+    sources -->|frames| queue --> engine
     engine --> proc --> packet
     engine --> rec --> output
     packet --> qt
@@ -82,7 +83,8 @@ flowchart LR
     api --> qt
     qt --> daq
     headless --> daq
-    engine -->|piezo phase steps| daq
+    qt -->|shared frame rate| engine
+    qt -->|Piezo on, triangle follows the rate| daq
     daq --> bench
     qt -.-> releases
     qt -.-> issues
@@ -92,7 +94,7 @@ flowchart LR
 
 Each camera is a `Channel` with its own `Engine` worker thread. Every camera call, the processing, recording and saving happen there, so the window stays responsive. The front end only changes settings, queues actions and reads the newest `FramePacket`. The Qt window draws that packet on the GPU, falling back to the CPU when OpenGL 3.3 is missing. Saved frames and recordings are rendered from the same packet, so they match the screen. Headless runs use the same channels without Qt. Processing, camera, DAQ and upload code import no GUI, so both front ends and the camera-free tests share it.
 
-Processing order for Previous and Reference views: noise reduction → (frame average) → difference (N frames back) → noise threshold → beam brightness → outlier filter → average → speckle filter → noise floor → peak hold → fixed gain, stretch or local normalization → invert → brightness, gain and contrast → gamma. Phase view: piezo phase steps → wrapped phase → minus the reference phase → sine/cosine filter.
+Processing order for Previous and Reference views: noise reduction → (frame average) → difference (N frames back) → noise threshold → beam brightness → outlier filter → average → speckle filter → noise floor → peak hold → fixed gain, stretch or local normalization → invert → brightness, gain and contrast → gamma. Phase view (no piezo steps at present, so it shows camera frames): piezo phase steps → wrapped phase → minus the reference phase → sine/cosine filter.
 
 ## What the program sends to GitHub
 

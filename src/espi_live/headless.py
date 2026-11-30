@@ -21,24 +21,23 @@ Config keys (all optional; command-line options override them)::
      "all_cameras": false,       # start every detected camera, not only the first
      "upload": true,
      "upload_still_mb": 3, "upload_clip_mb": 20,
-     "settings": {"mode": "Previous", "exposure_us": 8000},   # every camera
+     "settings": {"mode": "Previous", "exposure_us": 8000, "fps": 15},  # every camera
      "cameras": [{"serial": "12345678", "settings": {"gain_db": 3}}],  # or "index"
-     "daq": {"device": "Dev1",   # the NI DAQ: connect, apply and drive the piezo
-             "settings": {"piezo_mode": "triangle", "piezo_on": true,
-                          "piezo_bottom_v": 1, "piezo_top_v": 10,
-                          "piezo_scale": "manual", "piezo_um_per_v": 0.116,
-                          "piezo_follow_fps": true},
-             "arm": true,        # record the safety checklist (needs --daq-checklist-done)
-             "tune": true}}      # also run the experimental auto-tune
+     "frame_buffer": "auto",     # each FLIR camera's frame queue: auto, 4GB, 2GB, 1GB, 512MB
+     "daq": {"device": "Dev1",   # the NI DAQ: connect, apply and drive the piezos
+             "settings": {"piezo_on": true, "piezo_scale": "manual",
+                          "piezo_um_per_v": 0.116}}}
 
-``settings`` takes any field a saved profile does (see ``profiles.PERSISTED_FIELDS``).
-A ``daq`` block with a ``device`` connects at startup and, while the run lasts,
-keeps a ``piezo_follow_fps`` triangle at the frequency the frames need and runs
-auto-tune when ``tune`` is set. Without ``arm`` (or without the flag) the DAQ
-refuses to switch a real output on, and the run stops with that reason.
+``settings`` takes any field a saved profile does (see ``profiles.PERSISTED_FIELDS``);
+give FLIR cameras one frame rate there, since the piezos' one frequency
+follows it. A ``daq`` block with a ``device`` connects at startup and, with
+``piezo_on``, runs every assigned piezo driver's 0-9.5 V triangle at the
+frequency the frame rate needs, kept there while the run lasts. Its
+``arm`` and ``tune`` keys (older builds' safety checklist and auto-tune) are
+ignored.
 
 With ``--control`` the run does not stop on a timer: it takes JSON commands on
-stdin (NI DAQ, Phase view, camera settings, saves) and answers on stdout, see
+stdin (NI DAQ, piezos, frame rate, camera settings, saves) and answers on stdout, see
 ``headless_control``. A control run starts even with no camera, never uploads,
 and sets the NI outputs to 0 V on every way out. No GUI imports here.
 """
@@ -55,8 +54,8 @@ import time
 from dataclasses import asdict
 from datetime import datetime
 
-from espi_live import (capture_uploads, headless_control, log_uploads, paths, profiles,
-                       snapshots, updater)
+from espi_live import (camera, capture_uploads, headless_control, log_uploads, paths,
+                       profiles, snapshots, updater)
 from espi_live.channels import demo_channels, open_camera_channels
 from espi_live.feedback import FeedbackError
 from espi_live.logs import AppLog, header_lines
@@ -65,7 +64,7 @@ from espi_live.recording import safe_name
 DEFAULTS = {"duration_s": 0, "record": False, "save_interval_s": 0, "demo": False,
             "demo_cameras": 1, "all_cameras": False, "upload": True,
             "upload_still_mb": 3, "upload_clip_mb": 20, "settings": {}, "cameras": [],
-            "daq": {}}
+            "frame_buffer": "auto", "daq": {}}
 POLL_S = 0.25
 STATUS_EVERY_S = 30.0
 STOP_WAIT_S = 20.0
@@ -124,8 +123,7 @@ def main(args):
     Args: args is the argparse namespace from cli.
     Returns: The process exit code (see run()).
     """
-    return run(build_config(args), args.log_level, control=args.control,
-               checklist_done=args.daq_checklist_done)
+    return run(build_config(args), args.log_level, control=args.control)
 
 
 def install_signals(stop, log):
@@ -470,18 +468,18 @@ def shutdown(channels, log):
     return final
 
 
-def daq_session(channels, config, log, checklist_done):
+def daq_session(channels, config, log):
     """Make the session that drives the NI DAQ from the config file's block.
 
     Args: channels is the Channel list; config is the run config; log is the
-        AppLog; checklist_done is True when --daq-checklist-done was given.
+        AppLog.
     Returns: A headless_control.ControlSession, or None when the config has no
         "daq" block. Its close() must be called: it sets the outputs to 0 V.
     """
     block = config.get("daq") or {}
     if not block:
         return None
-    session = headless_control.ControlSession(channels, log, allow_arm=checklist_done)
+    session = headless_control.ControlSession(channels, log)
     try:
         session.configure_daq(block)
     except BaseException:
@@ -490,18 +488,17 @@ def daq_session(channels, config, log, checklist_done):
     return session
 
 
-def run_control(channels, config, stop, log, failures, checklist_done, replies):
+def run_control(channels, config, stop, log, failures, replies):
     """Serve JSON commands on stdin until quit, end of input, a signal or the duration.
 
     Args: channels is the Channel list (possibly empty); config is the run
         config; stop is the threading.Event the signal handler sets; log is the
-        AppLog; failures collects the labels of cameras that failed;
-        checklist_done is True when --daq-checklist-done was given; replies is
+        AppLog; failures collects the labels of cameras that failed; replies is
         the headless_control.line_writer() for stdout.
     Returns: None. The NI outputs are at 0 V and the DAQ thread is finished.
     """
-    session = headless_control.ControlSession(channels, log, allow_arm=checklist_done)
-    # The session hears the engines' events as well: phase_calibrate waits on one.
+    session = headless_control.ControlSession(channels, log)
+    # The session hears the engines' events as well, for commands that wait on one.
     session.pump = lambda: pump_events(channels, log, failures, session.note_event)
     log.info("Control: reading JSON commands on stdin, replying on stdout.")
     try:
@@ -513,13 +510,12 @@ def run_control(channels, config, stop, log, failures, checklist_done, replies):
         session.close()  # outputs to 0 V before the cameras stop
 
 
-def run(config, log_level=None, control=False, checklist_done=False):
+def run(config, log_level=None, control=False):
     """Run one headless batch.
 
     Args: config is the run config (see the module docstring); log_level is
         the --log-level name or None; control serves JSON commands on stdin
-        instead of running to a timer (see headless_control); checklist_done
-        lets the control session record the NI safety checklist.
+        instead of running to a timer (see headless_control).
     Returns: 0 on success; 1 when a camera failed or the run was cut short by
         an error; 2 when no camera could be opened (not in a control run); 3
         when uploads were wanted but did not all succeed.
@@ -540,6 +536,11 @@ def run(config, log_level=None, control=False, checklist_done=False):
     channels, failures, final, code = [], [], {}, 0
     session = None
     try:
+        try:
+            camera.set_buffer_choice(config.get("frame_buffer", camera.BUFFER_AUTO))
+        except ValueError as exc:
+            log.warning(f"Config frame_buffer: {exc}; using auto.")
+            camera.set_buffer_choice(camera.BUFFER_AUTO)
         channels = open_channels(config, log)
         if channels:
             configure(channels, config, log)
@@ -549,9 +550,9 @@ def run(config, log_level=None, control=False, checklist_done=False):
         else:
             code = 2
         if control:
-            run_control(channels, config, stop, log, failures, checklist_done, replies)
+            run_control(channels, config, stop, log, failures, replies)
         elif channels:
-            session = daq_session(channels, config, log, checklist_done)
+            session = daq_session(channels, config, log)
             loop(channels, config, stop, log, failures, session)
     except KeyboardInterrupt:
         log.write("Interrupted.")
