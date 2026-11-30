@@ -28,6 +28,7 @@ import queue
 import threading
 import time
 from dataclasses import dataclass, replace
+from functools import partial
 
 import cv2
 import numpy as np
@@ -47,8 +48,9 @@ from espi_live.processing import (DEEP_DTYPE, DEFAULT_DIFFERENCE_GAIN,
                                   ESPIProcessor, MAX_FRAMES_BACK,
                                   NoiseCalibration, NoiseFloorMap, PeakHold,
                                   RangeTracker, apply_display, apply_gain,
-                                  apply_levels, denoise_strength, display_lut,
-                                  embed_region, even_out_brightness, is_deep,
+                                  apply_levels, crop_region, denoise_strength,
+                                  display_lut, embed_region, even_out_brightness,
+                                  is_deep, keep_region,
                                   local_normalize, polygon_region,
                                   raw_difference, reject_outliers,
                                   single_field, smooth_speckle, stretch_levels,
@@ -333,11 +335,13 @@ def present(image, flip, demo, tone=None):
     return image
 
 
-def condition_difference(difference, frame, s):
+def condition_difference(difference, frame, s, mask=None):
     """Run the steps before averaging: threshold, even brightness, gain, outliers.
 
     Args: difference is the uint8 (or deep) difference image; frame is the
-        frame it came from; s is the Settings snapshot.
+        frame it came from; s is the Settings snapshot; mask, when given (a
+        drawn region's, same shape), limits the pixels the beam-brightness
+        correction measures its target brightness on.
     Returns: (difference, labview_order): the conditioned image, and whether
         the gain was applied already (LabVIEW order: Fixed gain only), so the
         later steps must not apply it again.
@@ -346,7 +350,7 @@ def condition_difference(difference, frame, s):
         difference = cv2.threshold(difference, int(s.threshold) - 1, 0,
                                    cv2.THRESH_TOZERO)[1]
     if s.even_brightness:
-        difference = even_out_brightness(difference, frame)
+        difference = even_out_brightness(difference, frame, mask=mask)
     # LabVIEW order (Fixed gain only): gain and saturate each frame,
     # then average and scale the mean by the multiplier.
     labview_order = s.gain_before_average and not s.scale_range
@@ -411,7 +415,9 @@ def finish_difference(averaged, s, measure=True, peaks=None, ranges=None,
         floor is a NoiseFloorMap result to subtract, or None; floor_sample is
         called with the filtered image and now before the floor is taken off
         (a noise floor measurement), or None; mask, when given, selects the
-        pixels the stretch range is measured on (a polygon region).
+        pixels the stretch range and the measured levels come from (a drawn
+        region: Auto stretch, Fixed gain and Local normalization all measure
+        inside it only).
     Returns: (image, levels): the processed uint8 image (the display gamma is
         still to apply; a deep difference is rounded to 8 bits only here) and
         (low, high, scaled_low,
@@ -431,7 +437,7 @@ def finish_difference(averaged, s, measure=True, peaks=None, ranges=None,
     if s.normalize_window > 0:
         image = local_normalize(averaged, s.normalize_window, s.min_range)
         if measure:
-            low, high, _, _ = cv2.minMaxLoc(averaged)
+            low, high, _, _ = cv2.minMaxLoc(averaged, mask=mask)
             levels = (level(low, averaged), level(high, averaged), None, None)
     elif s.scale_range:
         low, high = stretch_levels(averaged, s.clip_percent, mask)
@@ -455,13 +461,28 @@ def range_text(levels, s):
     """Describe finish_difference's levels for the status bar.
 
     Args: levels is its fourth result (not None); s is the Settings snapshot.
-    Returns: Text such as "Input: 0–12    Scaled: 0–255".
+    Returns: Text such as "Input: 0–12    Scaled: 0–255"; "Input (region)"
+        when a drawn region limits where the levels were measured.
     """
     low, high, scaled_low, scaled_high = levels
     low, high = level_text(low), level_text(high)
+    measured = "Input (region)" if s.polygon else "Input"
     if scaled_low is None:
-        return f"Input: {low}–{high}    Local normalization {s.normalize_window} px"
-    return f"Input: {low}–{high}    Scaled: {scaled_low}–{scaled_high}"
+        return f"{measured}: {low}–{high}    Local normalization {s.normalize_window} px"
+    return f"{measured}: {low}–{high}    Scaled: {scaled_low}–{scaled_high}"
+
+
+def region_text(polygon):
+    """Describe a camera's drawn region for the log.
+
+    Args: polygon is the Settings polygon (normalized corners), or () for none.
+    Returns: One sentence.
+    """
+    if not polygon:
+        return "Region cleared: processing uses the whole frame."
+    return (f"Region: {len(polygon)} corners. Previous, Reference, Phase and Raw "
+            "difference process only the pixels inside it, and the stretch and "
+            "levels are measured there; Raw view still shows the whole frame.")
 
 
 def reference_text(processor, now):
@@ -1032,7 +1053,9 @@ class Engine:
         last_rolling = applied.rolling
         last_refresh = applied.ref_refresh_s
         region_key = None
-        bounds, region_mask = None, None
+        bounds, region_mask = None, None  # the difference views' crop (filter-padded)
+        tight_bounds, tight_mask = None, None  # Phase and Raw difference: no padding
+        logged_polygon = ()
         last_single_field = applied.single_field
         last_noise = applied.noise_reduction
         last_ref_frames = applied.ref_frames
@@ -1206,6 +1229,21 @@ class Engine:
                                        if s.polygon else (None, None))
                 processor.reset_previous()
                 processor.reset_avg()
+                if region_key is None or key[:2] != region_key[:2]:
+                    # The outline or the frame size changed (not only the
+                    # speckle filter). Phase and Raw difference crop to the
+                    # outline's own box, which the filter never moves; the
+                    # phase reference, stretch range and peaks start over.
+                    tight_bounds, tight_mask = (polygon_region(frame.shape, s.polygon,
+                                                               0, "Gaussian")
+                                                if s.polygon else (None, None))
+                    self._phase.restart()
+                    self._phase.clear_reference()
+                    ranges.reset()
+                    peaks.reset()
+                if s.polygon != logged_polygon:
+                    self.log.write(region_text(s.polygon))
+                    logged_polygon = s.polygon
                 region_key = key
             if processor.ref is not None and processor.ref.shape != frame.shape:
                 processor.ref = None
@@ -1280,6 +1318,8 @@ class Engine:
             if s.raw_difference:
                 raw_previous = frame.copy()  # outlives this iteration's frame
                 image = raw_difference(frame, earlier)
+                if image is not None:  # black outside a drawn region, like every view
+                    image = keep_region(image, tight_bounds, tight_mask)
                 gamma = 1.0  # ... except Raw difference, which applies nothing
                 self._cut_square(frame if image is None else image, image is not None,
                                  "Raw difference", False, now)
@@ -1290,7 +1330,11 @@ class Engine:
                     last_range_time = now
             elif phase_view:
                 gamma = 1.0  # the grey level is the phase: no curve
-                image = self._phase_frame(frame, s, now)
+                # A drawn region: the phase steps, phase and step angle are
+                # measured on its box only, and the outside is black.
+                image = self._phase_frame(crop_region(frame, tight_bounds), s, now)
+                if image is not None and tight_bounds is not None:
+                    image = embed_region(image, tight_bounds, frame.shape, tight_mask)
                 if image is not None:
                     self._cut_square(image, True, "Phase", s.flip_horizontal, now)
                 self._drop_calibration("Phase view")
@@ -1325,7 +1369,7 @@ class Engine:
                         processor.ref.shape == frame.shape),
                         s.mode, s.flip_horizontal, now)
                     difference, labview_order = condition_difference(
-                        unconditioned, measurement, s)
+                        unconditioned, measurement, s, region_mask)
                     count = 1 if s.average_frames_first else s.average
                     scale = None
                     if labview_order:
@@ -1340,9 +1384,11 @@ class Engine:
                                 processor.average(difference, count, scale))
                 if averaged is not None:
                     floor, floor_sample = self._floor_use(s, processor, measurement.shape)
+                    sample = (self._sample_noise if region_mask is None else
+                              partial(self._sample_noise, mask=region_mask))
                     image, levels = finish_difference(
                         averaged, s, update_range, peaks=peaks,
-                        ranges=ranges, now=now, sample=self._sample_noise,
+                        ranges=ranges, now=now, sample=sample,
                         labview_order=labview_order, floor=floor,
                         floor_sample=floor_sample, mask=region_mask)
                     if bounds is not None:
@@ -1373,7 +1419,8 @@ class Engine:
                     if s.raw_difference:
                         self._publish_raw_compare(frame, earlier, packet)
                     else:
-                        self._publish_compare(processor, measured, s, packet, now)
+                        self._publish_compare(processor, measured, s, packet, now,
+                                              (bounds, region_mask))
                     last_compare = now
             elif (s.mode == "Previous" and self._compare.is_set() and
                     now - last_compare >= COMPARE_INTERVAL_S and
@@ -1623,19 +1670,20 @@ class Engine:
                 self._square_packet = packet
         self._square_cut, self._square_time = request, now
 
-    def _publish_compare(self, processor, frame, s, packet, now):
+    def _publish_compare(self, processor, frame, s, packet, now, region=(None, None)):
         """Publish the baseline, the current frame and their difference.
 
         Args: processor is the ESPIProcessor; frame is this iteration's frame
             (after single-field and noise reduction); s is the Settings
             snapshot; packet is the FramePacket just published; now is the
-            monotonic time.
+            monotonic time; region is the drawn region's (bounds, mask) from
+            polygon_region, or (None, None) for the whole frame.
         Returns: None. In Reference and Previous views the difference is the
             published packet itself (with its averaging) and, in Previous
             view, the baseline is the earlier frame that difference
             subtracted. In Raw view the baseline is the reference and the
             difference is one difference from it, processed like Reference
-            view but without averaging.
+            view but without averaging (inside the region only, like it).
         """
         flip = s.flip_horizontal
         tone = display_lut(s.display_gain, s.contrast, s.brightness)
@@ -1663,11 +1711,15 @@ class Engine:
             if s.mode == "Reference":
                 difference = packet
             else:
+                bounds, mask = region
+                crop = crop_region(frame, bounds)
                 single, labview_order = condition_difference(
-                    cv2.absdiff(frame, ref), frame, s)
+                    cv2.absdiff(crop, crop_region(ref, bounds)), crop, s, mask)
                 image, _ = finish_difference(
                     single, s, measure=False, now=now,
-                    labview_order=labview_order)
+                    labview_order=labview_order, mask=mask)
+                if bounds is not None:
+                    image = embed_region(image, bounds, frame.shape, mask)
                 difference = FramePacket(packet.sequence,
                                          present(image, flip, self.demo, tone),
                                          s.gamma, "Reference", self.demo)
@@ -1812,18 +1864,19 @@ class Engine:
         self.log.write(f"Recording AVI: {path} at {fps:.1f} fps")
         return signature
 
-    def _sample_noise(self, image, now):
+    def _sample_noise(self, image, now, mask=None):
         """Feed a running noise calibration and finish it when its time is up.
 
         Args: image is the processed difference frame, before the stretch;
-            now is the monotonic time.
+            now is the monotonic time; mask, when given, is the drawn
+            region's mask (image's shape): only the pixels inside are measured.
         Returns: None. On completion sets min_range, logs the result and
             sends a "noise_calibrated" event carrying the new floor.
         """
         calibration = self._calibration
         if calibration is None:
             return
-        calibration.add(image)
+        calibration.add(image, mask)
         if not calibration.done(now):
             return
         self._calibration = None
