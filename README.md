@@ -40,7 +40,59 @@ In the app, **F1** (**Help > User Guide**) opens the full manual. Logs, saved fr
 
 ## How it works
 
-Camera acquisition and processing run on a worker thread, and the Qt window draws the newest result on the GPU. Processing order for Previous and Reference views: noise reduction → (frame average) → difference (N frames back) → noise threshold → beam brightness → outlier filter → average → speckle filter → noise floor → peak hold → fixed gain, stretch or local normalization → invert → brightness, gain and contrast → gamma. Phase view: piezo phase steps → wrapped phase → minus the reference phase → sine/cosine filter.
+```mermaid
+flowchart LR
+    subgraph sources["Camera sources · sources.py"]
+        flir["FLIR cameras<br/>camera.py · PySpin"]
+        analog["Sony XC-ST50 via USB-Live2<br/>capture.py · OpenCV"]
+        phone["iPhone ESPI Camera app<br/>iphone.py · usbmux.py"]
+        demo["Simulated interferometer<br/>simulation.py"]
+    end
+
+    subgraph channel["One Channel per camera · channels.py"]
+        engine["Engine worker thread<br/>engine.py"]
+        proc["ESPI processing<br/>processing.py · phase.py"]
+        packet["FramePacket<br/>newest wins"]
+        rec["Recording and saving<br/>recording.py"]
+    end
+
+    subgraph fronts["Front ends · cli.py"]
+        qt["Qt window<br/>qt_app.py · GPU display"]
+        headless["Headless run<br/>headless.py · headless_control.py"]
+    end
+
+    api["Control API<br/>control.py · 127.0.0.1:8364"]
+    daq["NI DAQ thread<br/>daq.py · generator and piezo drivers"]
+    bench["Bench hardware<br/>specimen exciter, reference piezo"]
+    output[("output/<br/>logs · frames · recordings")]
+
+    subgraph github["GitHub"]
+        releases["Releases<br/>updater.py"]
+        issues["Issues<br/>error reports, feature requests, Codex changes"]
+        private["Private repositories<br/>run logs, captures"]
+    end
+
+    sources -->|frames| engine
+    engine --> proc --> packet
+    engine --> rec --> output
+    packet --> qt
+    packet --> headless
+    qt -->|settings and actions| engine
+    headless -->|settings and actions| engine
+    api --> qt
+    qt --> daq
+    headless --> daq
+    engine -->|piezo phase steps| daq
+    daq --> bench
+    qt -.-> releases
+    qt -.-> issues
+    qt -.-> private
+    headless -.-> private
+```
+
+Each camera is a `Channel` with its own `Engine` worker thread. Every camera call, the processing, recording and saving happen there, so the window stays responsive. The front end only changes settings, queues actions and reads the newest `FramePacket`. The Qt window draws that packet on the GPU, falling back to the CPU when OpenGL 3.3 is missing. Saved frames and recordings are rendered from the same packet, so they match the screen. Headless runs use the same channels without Qt. Processing, camera, DAQ and upload code import no GUI, so both front ends and the camera-free tests share it.
+
+Processing order for Previous and Reference views: noise reduction → (frame average) → difference (N frames back) → noise threshold → beam brightness → outlier filter → average → speckle filter → noise floor → peak hold → fixed gain, stretch or local normalization → invert → brightness, gain and contrast → gamma. Phase view: piezo phase steps → wrapped phase → minus the reference phase → sine/cosine filter.
 
 ## What the program sends to GitHub
 

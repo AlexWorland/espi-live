@@ -8,7 +8,7 @@
 
 ### Current state
 
-- `README.md` is a short overview: features, supported cameras, how to start, the processing order, what the program sends to GitHub, and where the rest of the documentation is.
+- `README.md` is a short overview: features, supported cameras, how to start, a mermaid architecture diagram with the processing order, what the program sends to GitHub, and where the rest of the documentation is.
 - The maintainer sections (running from source, tests, headless runs, the control API, releases, automatic updates, feature requests, logs and error reports, Open in Codex, the full layout, other variants) moved unchanged into the new `docs/development.md`, which adds a table of the repository secrets.
 - How to use the viewer is left to the user guide (**Help > User Guide**, F1), which already covered every control the README described.
 - Open in Codex now points Codex at the user guide for questions about features.
