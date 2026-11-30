@@ -15,11 +15,20 @@
   dropped frames matter, reduce ROI, reduce bit depth only if acceptable, or
   reduce the rate/exposure; profile before making defaults more aggressive.
 - A USB3 camera can build latency if the display/processing loop cannot keep up.
-  The stream node map offers `StreamBufferHandlingMode`; `NewestOnly` is usually
-  the appropriate starting policy for a *live preview* where recency matters
-  more than processing every frame. It intentionally drops queued frames. For
-  recording or measurement, choose a policy based on data-loss requirements and
-  explicitly surface/drop-count behavior.
+  The stream node map offers `StreamBufferHandlingMode`; `NewestOnly` suits a
+  pure live preview where recency matters more than processing every frame,
+  but it drops queued frames, and a dropped frame breaks Previous-view ESPI
+  (the difference then spans two piezo steps). The viewer therefore uses
+  `OldestFirst` with `StreamBufferCountMode=Manual` and a large
+  `StreamBufferCountManual` (`camera.configure_buffers`, set before
+  `BeginAcquisition`): one of 4 GB, 2 GB, 1 GB or 512 MB of frames per camera,
+  chosen once at start from the free memory or by hand. Spinnaker allocates
+  the whole queue when acquisition starts. A frame is lost only when the queue
+  is full; `StreamDroppedFrameCount` then rises, which the engine reports as
+  `dropped` and the window answers by lowering the shared frame rate
+  (`rate_sync`). The rate itself is matched to what processing sustains, so
+  the queue only absorbs short stalls; after a rate change it is flushed
+  (`CameraSession.flush`: `GetNextImage(1)` + `Release` until empty).
 
 ## ROI and pixel-format changes
 

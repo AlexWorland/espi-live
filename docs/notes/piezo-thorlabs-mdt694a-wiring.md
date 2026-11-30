@@ -124,35 +124,34 @@ Wavetek Model 19  MAIN OUT ──BNC──> Thorlabs MDT694A  EXT INPUT (0–10 
   MDT694A must never get a negative input (below).
 
 The DAQ's AO makes the same positive triangle at a frequency set exactly
-from software, and also the held levels and steps the Phase view needs, so
-the Wavetek left the piezo chain. It has no remote interface; keeping it
+from software, so the Wavetek left the piezo chain. It has no remote interface; keeping it
 would leave amplitude and offset on its knobs.
 
 ## Settings in ESPI live
 
-**Devices → Frequency generator and piezo (NI DAQ)…**, per piezo driver:
+**Devices → Frequency generator and piezo (NI DAQ)…**:
 
-- **Safety limit**: at most **10 V** (the MDT694A's input range), for each
-  driver separately.
-- **Mode**: **Triangle at its own frequency** for the slow ramp, or **Hold a
-  voltage** for the Phase view's phase steps. To reproduce the Wavetek's
-  ramp: **Bottom** 0.5 V, **Top** 9.5 V, **Frequency** 0.281 Hz. With the
-  OUTPUT ADJ knob at zero, that is about 7.5 V to 142.5 V on the piezo.
-- **Thor 1 / Thor 2 steps camera**: which camera's Phase view that driver
-  steps. "Follow the displayed camera" keeps the original one-camera
-  behaviour; pick a camera per driver to phase-step two cameras at once.
-- The program refuses any piezo level below 0 V (`daq.PIEZO_FLOOR_V`) in
-  every mode, phase steps included, and any level above that driver's
-  safety limit.
-- The two analog outputs share one sample clock. A triangle needs the
-  frequency generator off or on a counter. With **both** drivers running
-  triangles they must agree on one frequency (the app says so when they
-  do not); held levels and phase steps — what the Phase view uses — run
-  independently on the two outputs.
-- A sine follows the generator's analog output. That is possible for Thor 1
-  (generator on AO 0, sine on AO 1) or for Thor 2 alone (generator on
-  AO 0, sine on AO 1, Thor 1 off) — but not for both drivers at once,
-  and not together with a triangle.
+- **Assign outputs**: Thor 1 → AO 1, Thor 2 → AO 0 (or Off). With Thor 2 on
+  AO 0 the frequency generator must be on a counter or Off.
+- **Piezo on** (also in the main window's Camera section) starts both
+  drivers at once: every assigned driver runs a triangle from **0 V to
+  9.5 V**, fixed in the program (`daq.PIEZO_FLOOR_V`, `daq.PIEZO_TOP_V`):
+  nothing below 0 V or above 9.5 V is ever sent. With the OUTPUT ADJ knob at
+  zero that is 0 V to 142.5 V on the piezo, under the MDT694A's 150 V limit.
+- The triangles' one frequency comes from the shared camera frame rate and
+  **Phase per frame** (180°): f = phase per frame × fps ÷ (2 × 9.5 V ×
+  phase per volt), with the phase per volt from Thor 1's scale (Manual: the
+  PE4's ~0.1 µm/V, gain 15, 45°; or Calibrated: a measured volts per 90°).
+  At 30 fps with the manual numbers that is about 0.24 Hz, close to the
+  Wavetek's 0.281 Hz. It is set again when the frame rate moves it by more
+  than the **Follow threshold** (3 %).
+- Both triangles share the one AO sample clock, so they run at the same
+  frequency and span. If Thor 2's calibration differs from Thor 1's, its
+  phase per frame differs too; the DAQ window shows it.
+- The triangles need the frequency generator off or on a counter (both
+  analog outputs share one sample clock).
+- There are no held levels or phase steps any more (the Phase view shows
+  camera frames).
 
 ### Safe order at the bench
 
@@ -160,26 +159,24 @@ One Thor:
 
 1. With the MDT694A off, connect AO 1 to its EXT INPUT; turn OUTPUT ADJ to zero.
 2. Plug in the DAQ and start ESPI live; connect the device in the DAQ window.
-3. Switch the MDT694A on, then apply the piezo settings.
+3. Switch the MDT694A on, then tick **Piezo on**.
 4. Before unplugging the DAQ: **All outputs to 0 V**, then switch the MDT694A
    off. The DAQ's outputs are undefined for a moment while it powers up.
 
-Two Thors: the same order, one amplifier at a time —
+Two Thors: the same order. Both drivers get the same triangle at the same
+frequency, so it does not matter which Thor is which —
 
 1. With both MDT694As off, connect AO 1 → #1 EXT INPUT and AO 0 → #2 EXT
    INPUT; turn both OUTPUT ADJ knobs to zero.
-2. Plug in the DAQ and start ESPI live; connect the device in the DAQ window.
-3. Switch **one** MDT694A on, apply that driver's settings with only its
-   "Piezo on" ticked, and check its piezo behaves; then switch the second
-   MDT694A on and apply the second driver.
+2. Plug in the DAQ and start ESPI live; connect the device in the DAQ window,
+   assign Thor 2 to AO 0 (the generator on a counter or Off) and Apply.
+3. Switch both MDT694As on, then tick **Piezo on**: both triangles start.
 4. Before unplugging the DAQ: **All outputs to 0 V**, then switch both
    MDT694As off.
 
-Keep Top × 15 + the knob's voltage at or below each MDT694A's lit limit
-(150 V), and set each driver's safety limit in the app to what its own
-amplifier and piezo tolerate. The safety checklist is asked per switched-on
-driver and socket, so wiring the second Thor means ticking its checks too
-before its drive signals start.
+Keep 9.5 V × 15 (142.5 V) plus the knob's voltage at or below each
+MDT694A's lit limit (150 V): keep the OUTPUT ADJ knobs at zero, or below
+7.5 V.
 
 ## Later: the Wavetek alongside the DAQ
 

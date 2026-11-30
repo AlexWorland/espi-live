@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-11-29 — One frame rate for every camera, one Piezo on switch, frame buffers
+
+### Previous state
+
+- Each camera had its own frame rate. FLIR cameras used Spinnaker's `NewestOnly` buffer handling, so when processing fell behind (the BFS-U3-200S6M at 20 MP processed about 13 of 19 fps) frames were overwritten and dropped, and a Previous-view difference then spanned two piezo steps instead of one.
+- Each piezo driver had its own mode (Hold with Step −/+, Sine, or a Triangle between Bottom and Top), safety limit, frequency, "Follow the camera's frame rate" box (following the processed rate of its paired camera), camera pairing, and Thor 1 an experimental auto-tune. Drive signals to a real device waited for a safety checklist.
+- A driver whose output was assigned but switched off could be stepped by the Phase view anyway: the piezo then sat at a steady voltage above 0 V while the other driver ran its triangle.
+
+### Current state
+
+- **One frame rate for every FLIR and dummy-mode camera** (an analog capture stick and an iPhone keep their own). **Match rate** (Camera section; it also runs by itself a moment after the cameras start, and when cameras are added or removed) runs them for about 6.5 s at the highest rate they all reach, measures each camera's processing capacity, and sets every camera and the piezos to 90 % of the slowest. A camera that later falls behind, or whose stream drops frames, lowers the rate again (logged); nothing raises it by itself. The frame-rate box and the startup dialog's FLIR rows set the shared rate.
+- **Frame buffers**: FLIR cameras queue frames oldest first (`OldestFirst`), so nothing is dropped while processing catches up. Each queue is 4 GB, 2 GB, 1 GB or 512 MB: Auto picks the largest that fits in half the free memory when the first camera opens, or choose one in **Frame buffer** (kept between runs, used when a camera next opens). Up to that much memory per FLIR camera is set aside while it runs. Frames queued at an old rate are discarded when the rate changes.
+- **Piezo on**: one checkbox for both piezos, in the Camera section and the NI DAQ window. Every assigned driver runs a triangle from 0 V to 9.5 V (fixed; nothing above 9.5 V is ever sent) at the one frequency the shared frame rate needs for the Phase per frame (180°), using Thor 1's scale; it follows the rate when the frequency would move by more than the **Follow threshold** (a new DAQ setting, default 3 %). Unticked, every piezo output is at 0 V. Ticking it with no device connected connects the saved one. With different calibrations, Thor 2's phase per frame differs, and the DAQ window says so.
+- Removed: the safety checklist, the Hold and Sine modes, Bottom/Top, the piezo safety limits, Step −/+, the camera pairing, auto-tune, and Phase-view piezo stepping with Calibrate phase step (the Phase view shows camera frames). Saved DAQ settings keep their outputs, scale and generator; Thor 2's own frequency and follow settings are dropped. The off-piezo voltage can no longer happen: nothing writes a held level.
+- The status bar groups every camera's camera, processed and capacity rates and dropped frames when more than one camera runs.
+- Control server: `GET/POST /acquisition` (shared rate, Match rate, frame buffers, each camera's rates) and `espi_live control acquisition [rate FPS | match | buffer SIZE]`; `POST /daq` `piezo` on/off (`control daq piezo on|off`); `fps` sent to a synced camera goes to all of them. Removed: the `step`, `attach`, `detach`, `checklist`, `approve` and `tune` DAQ actions. `GET /status` works again (the DAQ part of the backend was unreachable).
+- Headless: `frame_buffer` config key; `piezo` and `set_rate` control commands; `daq_arm`, `piezo_step`, `piezo_tune` and the `phase_*` commands are gone; old configs' `arm`/`tune` keys and retired piezo settings are ignored with a warning, and `--daq-checklist-done` is accepted and ignored.
+- Defaults: cameras still start at the requested 30 fps (clamped to each camera), but the automatic match changes the rate a few seconds later; recordings follow the shared rate. Exposure, gain and recording behaviour are unchanged.
+
 ## 2026-11-29 — Python 3.12 on the camera PC, installed by the setup itself
 
 ### Previous state
