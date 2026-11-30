@@ -236,8 +236,8 @@ class ConfigureCameraTests(FakeSpinTestCase):
         self.assertEqual(nodemap.nodes["Gain"].value, 0.0)
         self.assertIs(nodemap.nodes["AcquisitionFrameRateEnable"].value, True)
         self.assertEqual(nodemap.nodes["AcquisitionFrameRate"].value, 30.0)
-        self.assertEqual(self.cam.stream_nodemap.nodes[
-            "StreamBufferHandlingMode"].value, 1)
+        handling = self.cam.stream_nodemap.nodes["StreamBufferHandlingMode"]
+        self.assertEqual(handling.value, handling.entries["OldestFirst"].value)
         self.assertEqual(self.log.at("WARNING"), [])
 
     def test_writes_given_exposure_gain_and_frame_rate(self):

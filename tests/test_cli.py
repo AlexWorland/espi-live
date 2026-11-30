@@ -164,15 +164,20 @@ class ControlOptionTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--control needs --headless", err)
 
-    def test_checklist_flag_needs_control(self):
-        """--daq-checklist-done without --control is a usage error (exit 2).
+    def test_old_checklist_flag_is_accepted_and_ignored(self):
+        """--daq-checklist-done from older command lines no longer stops a run.
+
+        The DAQ safety checklist is gone, so the flag is parsed and does nothing.
 
         Args: None.
         Returns: None.
         """
-        code, _, err = run_cli(["--headless", "--daq-checklist-done"])
-        self.assertEqual(code, 2)
-        self.assertIn("--daq-checklist-done needs --headless --control", err)
+        from espi_live import headless
+        with mock.patch.object(headless, "main", return_value=0) as main:
+            code, _, err = run_cli(["--headless", "--daq-checklist-done"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        main.assert_called_once()
 
     def test_headless_control_reaches_the_run(self):
         """Both flags arrive in headless.main's namespace.

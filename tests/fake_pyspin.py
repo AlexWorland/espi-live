@@ -20,15 +20,17 @@ class FakeNode:
     """A GenICam node (enum, enum entry, boolean or float)."""
 
     def __init__(self, value=0.0, minimum=0.0, maximum=100.0, readable=True,
-                 writable=True, entries=None):
+                 writable=True, entries=None, increment=1):
         """Create a node.
 
         Args: value is the initial value; minimum and maximum are the float
             limits; readable and writable are the access flags; entries maps
-            entry names to FakeNode enum entries for enumeration nodes.
+            entry names to FakeNode enum entries for enumeration nodes;
+            increment is an integer node's step.
         Returns: None.
         """
         self.value = value
+        self.increment = increment
         self.minimum = minimum
         self.maximum = maximum
         self.readable = readable
@@ -85,6 +87,16 @@ class FakeNode:
         Returns: The maximum.
         """
         return self.maximum
+
+    def GetInc(self):
+        """Return an integer node's step, or raise when configured to fail.
+
+        Args: None.
+        Returns: The increment.
+        """
+        if self.fail_limits:
+            raise FakeSpinnakerException("limits failed")
+        return self.increment
 
     def GetEntryByName(self, name):
         """Look up an enumeration entry.
