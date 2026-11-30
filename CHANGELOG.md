@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-11-29 — Control API and region fixes found by new tests; suite back to 100%
+
+### Previous state
+
+- The control server's `GET /status` and both `/daq` endpoints answered 500 (`AttributeError`) in the running app: the second-window class had been pasted into the middle of the control backend, so the NI DAQ methods landed on the wrong class.
+- `POST /daq` `attach` with a `camera` (`control daq attach S1`) answered 500, and `checklist` without `settings` answered 500, although `settings` is optional.
+- On the GPU image view (the default), a drawn region and its draft corners were never outlined unless a pixel square was outlined too.
+- A `tune` command that could not start auto-tune was still logged as "auto-tune started."; DAQ argument errors named the wrong argument (`approve` said it needs `on`).
+- The **Average N**, **Ref. frames** and **Filter width** tooltips still said they start at 4, 16 and 11 px, although every camera has started at 1, 1 and 0 (processing off) since the clean-first-boot change.
+- 19 tests still expected the old defaults, and `tests/test_engine.py` no longer imported, so the suite failed and line coverage was 95%, with `headless.py` left out of the gate.
+
+### Current state
+
+- `GET /status`, `GET /daq` and every `POST /daq` action work in the app; `attach` takes a camera by position, serial or label, and `checklist` without settings shows the checklist for the settings as they are.
+- The GPU view outlines a region and a draft as the CPU view does.
+- The log says "auto-tune did not start." with the reason; argument errors name the argument (`approve needs confirm as true or false`).
+- The three tooltips say each starts at its real value and suggest a value to try (Average N 4, Ref. frames 16, Filter width 11 px).
+- The suite passes at 100% line coverage with about 200 new tests (control API, NI DAQ bridge, binning and the startup dialog, regions, headless runs); `headless.py` is in the coverage gate.
+
 ## 2026-11-29 — Python 3.12 on the camera PC, installed by the setup itself
 
 ### Previous state

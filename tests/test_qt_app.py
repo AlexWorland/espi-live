@@ -1671,10 +1671,14 @@ class SimulatedObjectTests(WindowTestCase):
     def test_switch_live_hides_control_and_keeps_live_default(self):
         """After a live switch the control hides and the camera keeps its own default.
 
+        Camera profiles are turned on, so the synthetic camera's choice is
+        kept under its own key.
+
         Args: None.
         Returns: None.
         """
         w = self.window
+        w.profiles.camera_profiles = True
         w.simulated_object.setCurrentText("Follow DAQ")
         self.engine.update_settings(record=False, mode="Raw")  # as _switch_live does
         self.engine.demo_source = None  # so does leaving the synthetic source
@@ -1902,12 +1906,13 @@ class SettingsGuideTests(WindowTestCase):
         w = self.window
         expected = {
             w.noise_reduction: ("sensor noise", "Start at 0"),
-            w.average: ("difference frames", "square root of N", "Starts at 4"),
+            w.average: ("difference frames", "square root of N", "Starts at 1"),
+            w.ref_frames: ("frozen grain", "Starts at 1"),
             w.rolling: ("one image", "frame rate", "lag"),
             w.ref_refresh: ("drift", "Start at 0"),
             w.smoothing_combo: ("Oriented", "along them", "Gaussian", "Median", "5 px",
                                 "Start with Oriented"),
-            w.smoothing: ("fringe spacing", "Starts at 11"),
+            w.smoothing: ("fringe spacing", "Starts at 0"),
             w.phase_steps: ("Hariharan", "quarter wave", "Start with 5-step"),
             w.phase_filter: ("sine/cosine", "black to white", "Starts at 9"),
             w.phase_settle: ("piezo step", "Starts at 2"),
@@ -1919,7 +1924,7 @@ class SettingsGuideTests(WindowTestCase):
             w.frames_back: ("Previous view", "Start at 1"),
             w.outlier_filter: ("neighbourhood", "Start at 0"),
             w.labview_button: ("LabVIEW ESPI 1.5", "Fixed gain", "your own settings",
-                               "Off by default", "noise pipeline"),
+                               "Off by default", "processing off"),
             w.invert: ("bright and dark", "Start off"),
             w.flip_button: ("left to right", "Start off"),
             w.clip: ("speckles", "Start at 0"),
@@ -2666,7 +2671,7 @@ class ReferenceCompareTests(WindowTestCase):
         """
         self.window.ref_frames.spin.setValue(12)
         self.assertEqual(self.engine.settings().ref_frames, 12)
-        self.assertIn("Starts at 16", " ".join(self.window.ref_frames.toolTip().split()))
+        self.assertIn("Starts at 1;", " ".join(self.window.ref_frames.toolTip().split()))
         self.window._load_settings(replace(self.engine.settings(), ref_frames=3), {})
         self.assertEqual(self.window.ref_frames.spin.value(), 3)
         self.assertEqual(self.engine.settings().ref_frames, 12)  # not sent back
@@ -3208,11 +3213,13 @@ class EngineEventTests(WindowTestCase):
         """switched_live selects Raw, unchecks record and hides demo indicators.
 
         The dummy-mode values stay behind: the live camera starts from its
-        defaults (it has no saved profile here).
+        defaults (it has no saved profile here). Camera profiles are turned on
+        for this check, so the dummy values are kept under their own key.
 
         Args: None.
         Returns: None.
         """
+        self.window.profiles.camera_profiles = True
         self.window.record_button.setChecked(True)
         self.window.gain.spin.setValue(7.0)
         self.window.mode_group.buttons()[1].click()
@@ -3228,6 +3235,24 @@ class EngineEventTests(WindowTestCase):
         self.assertTrue(self.log.has("starts from its defaults"))
         demo = json.loads(FakeSettings.store["profiles/demo/DEMO1"])  # kept apart
         self.assertEqual(demo["settings"]["gain_db"], 7.0)
+
+    def test_switched_live_with_camera_profiles_off_stores_nothing(self):
+        """With camera profiles off (the default), the dummy values are dropped.
+
+        The live camera starts from its defaults and nothing is written under
+        profiles/, for the synthetic camera or the live one.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertFalse(self.window.profiles.camera_profiles)
+        self.window.gain.spin.setValue(7.0)
+        self.engine.update_settings(record=False, mode="Raw")  # as _switch_live does
+        self.engine.events.put(("switched_live", None))
+        self.window._handle_events()
+        self.assertEqual(self.engine.settings().gain_db, 0.0)
+        self.assertEqual(self.window.gain.value(), 0.0)
+        self.assertEqual([key for key in FakeSettings.store if key.startswith("profiles/")], [])
 
     def test_switch_failed_warns_and_keeps_demo(self):
         """switch_failed warns the user and stays in demo mode.
@@ -4028,7 +4053,7 @@ class ProfileWindowTests(unittest.TestCase):
         w.noise_reduction.spin.setValue(20)
         w.mode_group.buttons()[2].click()
         w.invert.setChecked(True)
-        w.scaling.setCurrentText(qt_app.SCALING_MODES[0])
+        w.scaling.setCurrentText(qt_app.SCALING_MODES[1])  # Auto stretch, not the default
         w.smoothing_combo.setCurrentText("Median")
         self.display(1)
         self.assertEqual(second.profile(), second.default_profile())
@@ -4036,7 +4061,7 @@ class ProfileWindowTests(unittest.TestCase):
                          (8000, 0, 0))
         self.assertEqual(self.checked_mode(), "Raw")
         self.assertFalse(w.invert.isChecked())
-        self.assertEqual(w.scaling.currentText(), qt_app.SCALING_MODES[1])
+        self.assertEqual(w.scaling.currentText(), qt_app.SCALING_MODES[0])
         self.assertIn("Settings of Synthetic camera (DEMO2)", w.profile_label.text())
         w.labview_button.setChecked(True)
         w.gain.spin.setValue(12.0)
@@ -4045,7 +4070,7 @@ class ProfileWindowTests(unittest.TestCase):
         s = first.profile().settings
         self.assertEqual((s.exposure_us, s.gain_db, s.noise_reduction, s.mode, s.invert,
                           s.scale_range, s.smoothing_method, s.flip_horizontal),
-                         (12000, 6.0, 20, "Reference", True, False, "Median", False))
+                         (12000, 6.0, 20, "Reference", True, True, "Median", False))
         self.assertIsNone(first.labview_saved)
         self.assertFalse(w.labview_button.isChecked())
         self.assertEqual((w.exposure.value(), w.gain.value()), (12000, 6.0))
@@ -4426,6 +4451,65 @@ class ProfileWindowTests(unittest.TestCase):
         self.assertTrue(self.log.has("Camera reset to defaults: Synthetic camera (DEMO1)"))
         w.close()
         self.assertNotIn(KEY1, FakeSettings.store)  # nothing to save afterwards
+
+    def test_reset_all_returns_every_camera_to_its_defaults_after_confirmation(self):
+        """No keeps everything; Yes resets every camera, forgets their profiles, keeps presets.
+
+        Args: None.
+        Returns: None.
+        """
+        w = self.window
+        first, second = self.channels
+        w.exposure.spin.setValue(20000)
+        w.labview_button.setChecked(True)
+        self.display(1)
+        w.gain.spin.setValue(4.0)
+        self.display(0)
+        self.save_preset("Kept")
+        self.assertIn(KEY1, FakeSettings.store)
+        self.assertIn(KEY2, FakeSettings.store)
+        w.reset_all_button.click()
+        title, text = self.dialogs.question.call_args.args[1:3]
+        self.assertEqual(title, "Reset all controls?")
+        self.assertIn("every control of all 2 cameras", text)
+        self.assertIn("exposure 8000 µs, gain 0 dB, 30 fps, Raw view, processing off", text)
+        self.assertEqual(first.profile().settings.exposure_us, 20000.0)
+        self.assertEqual(second.profile().settings.gain_db, 4.0)
+        self.dialogs.question.return_value = self.dialogs.Yes
+        w.reset_all_button.click()
+        for channel in self.channels:
+            self.assertEqual(channel.profile(), channel.default_profile(), channel.label)
+        self.assertEqual((w.exposure.value(), w.gain.value(), self.checked_mode()),
+                         (8000, 0, "Raw"))
+        self.assertFalse(w.labview_button.isChecked())
+        self.assertNotIn(KEY1, FakeSettings.store)
+        self.assertNotIn(KEY2, FakeSettings.store)
+        self.assertIn("presets/kept", FakeSettings.store)
+        self.assertTrue(self.log.has("All controls reset to defaults: Synthetic camera (DEMO1), "
+                                     "Synthetic camera (DEMO2)"))
+
+    def test_camera_entry_sliders_change_only_their_own_camera(self):
+        """An entry edits its own camera: kept on the Channel when idle, sent to its engine when processing.
+
+        Args: None.
+        Returns: None.
+        """
+        w = self.window
+        first, second = self.channels
+        entry = w.camera_entry_widgets[0]
+        self.assertIs(entry.channel, second)
+        self.assertIsNone(second.engine)
+        entry.sliders["gain_db"][0].spin.setValue(5.0)
+        self.assertEqual(second.settings.gain_db, 5.0)  # not processing: kept on the Channel
+        self.assertEqual(first.engine.settings().gain_db, 0.0)
+        self.assertEqual(w.gain.value(), 0.0)
+        self.display(1)
+        entry = w.camera_entry_widgets[0]
+        self.assertIs(entry.channel, first)
+        self.assertIsNotNone(first.engine)
+        entry.sliders["exposure_us"][0].spin.setValue(15000)
+        self.assertEqual(first.engine.settings().exposure_us, 15000.0)  # processing: its engine
+        self.assertEqual((w.exposure.value(), w.gain.value()), (8000, 5.0))  # camera 2 shown
 
     # ----- layout ---------------------------------------------------------------
 
@@ -6198,8 +6282,8 @@ class CaptureWindowTests(unittest.TestCase):
         self.assertEqual(window.scaling.currentText(), "Fixed gain")
         self.assertTrue(window.difference_gain.isEnabled())
         self.assertFalse(window.clip.isEnabled())
-        self.assertFalse(window.labview_button.isChecked())  # off: the noise pipeline
-        self.assertEqual(window.mode_group.checkedButton().text(), "Reference")
+        self.assertFalse(window.labview_button.isChecked())  # off by default
+        self.assertEqual(window.mode_group.checkedButton().text(), "Raw")
         self.assertTrue(window.report_label.isHidden())
         window.show_channel(self.flir)
         for widget in (window.exposure, window.gain, window.fps):
@@ -6208,7 +6292,10 @@ class CaptureWindowTests(unittest.TestCase):
             self.assertNotIn("Simulated", widget.toolTip())
             self.assertIn("Now:", widget.toolTip())
         self.assertTrue(window.single_field.isHidden())
-        self.assertEqual(window.scaling.currentText(), "Auto stretch")
+        self.assertEqual(window.scaling.currentText(), "Fixed gain")  # every camera's default
+        self.assertTrue(window.difference_gain.isEnabled())
+        self.assertFalse(window.clip.isEnabled())
+        window.scaling.setCurrentText("Auto stretch")
         self.assertFalse(window.difference_gain.isEnabled())
         self.assertTrue(window.clip.isEnabled())
         self.assertFalse(window.labview_button.isChecked())
@@ -6220,7 +6307,7 @@ class CaptureWindowTests(unittest.TestCase):
         window.labview_button.setChecked(False)  # back to the analog camera's own
         s = self.usb.engine.settings()
         self.assertEqual((s.mode, s.scale_range, s.auto_reference, s.average_frames_first,
-                          s.smoothing_method), ("Reference", False, True, True, "Oriented"))
+                          s.smoothing_method), ("Raw", False, True, True, "Oriented"))
 
     def test_single_field_checkbox_updates_engine(self):
         """Unticking the field toggle switches the engine to full frames.
@@ -8359,6 +8446,35 @@ class ViewClickAndOutlineTests(unittest.TestCase):
             view.paintGL()
         paint_box.assert_called_once_with(painter.return_value)
         painter.return_value.end.assert_called_once()
+
+    def test_gl_view_overlays_a_region_without_a_pixel_square(self):
+        """A saved region or a draft with corners is drawn even with no box outlined.
+
+        Args: None.
+        Returns: None.
+        """
+        view = qt_app.GLImageView()
+        self.addCleanup(view.deleteLater)
+        view.context = mock.MagicMock()
+        view.program, view.vao = mock.MagicMock(), mock.MagicMock()
+        view.image_texture, view.lut_texture = 7, 9
+        view.show_packet(make_packet(), np.zeros((256, 3), np.uint8), "k")
+        view.texture_shape, view.pending = (48, 64), None
+        with mock.patch.object(qt_app, "QPainter") as painter, \
+                mock.patch.object(view, "paint_polygon") as paint_polygon:
+            view.start_polygon()  # a draft with no corners yet: nothing to draw
+            view.paintGL()
+            painter.assert_not_called()
+            view.polygon_draft.append((0.5, 0.5))
+            view.paintGL()
+            self.assertEqual(painter.call_count, 1)
+            view.set_polygon(((0.1, 0.1), (0.9, 0.1), (0.5, 0.9)))
+            view.paintGL()
+        self.assertIsNone(view.box)
+        self.assertEqual(painter.call_count, 2)
+        self.assertEqual(paint_polygon.call_count, 2)
+        paint_polygon.assert_called_with(painter.return_value)
+        self.assertEqual(painter.return_value.end.call_count, 2)
 
 
 class PixelGridTests(unittest.TestCase):

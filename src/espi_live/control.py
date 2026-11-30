@@ -255,37 +255,38 @@ def coerce_daq_settings(values):
             for name, value in values.items()}
 
 
-def _coerce_daq_argument(kind, value, action):
+def _coerce_daq_argument(kind, value, action, key):
     """Coerce one DAQ action argument.
 
     Args: kind is the validator name from DAQ_ACTIONS; value is the decoded
-        JSON value; action is the action's name, for error messages.
+        JSON value; action and key are the action's and the argument's
+        names, for error messages.
     Returns: The coerced value. Raises ControlError (HTTP 400) when the
         value does not fit.
     """
     if kind == "text":
         if isinstance(value, str) and value.strip():
             return value.strip()
-        raise ControlError(f"{action} needs device as text, for example "
+        raise ControlError(f"{action} needs {key} as text, for example "
                            '"Simulated"')
     if kind == "settings":
         return coerce_daq_settings(value)
     if kind == "number":
         if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-            raise ControlError(f"{action} needs volts as a finite number")
+            raise ControlError(f"{action} needs {key} as a finite number")
         try:
             number = float(value)
         except ValueError:
-            raise ControlError(f"{action} needs volts as a finite number") from None
+            raise ControlError(f"{action} needs {key} as a finite number") from None
         if not math.isfinite(number):
-            raise ControlError(f"{action} needs volts as a finite number")
+            raise ControlError(f"{action} needs {key} as a finite number")
         return number
     if kind == "flag":
         if isinstance(value, bool):
             return value
         if isinstance(value, str) and value.strip().lower() in _BOOL_WORDS:
             return _BOOL_WORDS[value.strip().lower()]
-        raise ControlError(f"{action} needs on as true or false")
+        raise ControlError(f"{action} needs {key} as true or false")
     return value  # "camera": any JSON value; _resolve() reports bad ones
 
 
@@ -631,8 +632,10 @@ class ControlService:
                     raise ControlError(f"{name} needs {key!r}; GET / describes "
                                        "the DAQ actions")
                 continue
-            arguments[key] = _coerce_daq_argument(kind, payload[key], name)
+            arguments[key] = _coerce_daq_argument(kind, payload[key], name, key)
         if name == "attach":
+            # The backend gets the resolved position, never the raw selector.
+            arguments.pop("camera", None)
             arguments["camera_index"] = self._resolve(payload.get("camera"))["index"]
         result = self.backend.daq_action(name, **arguments)
         return {"ok": True, "action": name, "result": result}

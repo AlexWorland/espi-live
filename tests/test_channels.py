@@ -133,15 +133,18 @@ class ChannelTests(ChannelTestCase):
         self.assertTrue(self.channel(CameraInfo("DEMO1"), demo=True).demo)
         self.assertEqual(idle.engines(), [])
 
-    def test_analog_channel_starts_with_the_noise_pipeline(self):
-        """An analog channel starts in Reference view with the LabVIEW flow off.
+    def test_analog_channel_starts_with_processing_off(self):
+        """An analog channel starts in Raw view, like every camera, with the LabVIEW flow off.
 
         Args: None.
         Returns: None.
         """
         analog = self.channel(CameraInfo("video 1", "Hauppauge USB-Live2",
                                          kind="capture", vid=0x2040, pid=0xC200))
-        self.assertEqual(analog.settings.mode, "Reference")
+        self.assertEqual(analog.settings.mode, "Raw")
+        self.assertEqual((analog.settings.average, analog.settings.ref_frames,
+                          analog.settings.smoothing, analog.settings.scale_range),
+                         (1, 1, 0, False))
         self.assertTrue(analog.settings.auto_reference)
         self.assertTrue(analog.settings.average_frames_first)
         self.assertIsNone(analog.labview_saved)
@@ -639,3 +642,61 @@ class ReportingStartupTests(ChannelTestCase):
         with mock.patch.object(error_reports, '_reporter', reporter):
             self.channels = channels.open_camera_channels(self.log)
         self.assertEqual(set(reporter.context['serials']), {'1', '2'})
+
+
+class StartupChoiceTests(ChannelTestCase):
+    """open_camera_channels with the startup frame-rate and resolution choice."""
+
+    def test_choose_sees_every_camera_before_any_opens(self):
+        """The choice callback gets every channel while all cameras are still closed.
+
+        Args: None.
+        Returns: None.
+        """
+        seen = []
+
+        def choose(found):
+            """Record what the startup dialog would be shown.
+
+            Args: found is the list of detected channels.
+            Returns: None.
+            """
+            seen.append(([channel.info.serial for channel in found],
+                         [channel.active for channel in found],
+                         [list(cam.calls) for cam in self.system.camera_list.cameras]))
+
+        found = channels.open_camera_channels(self.log, choose=choose)
+        self.channels.extend(found)
+        self.assertEqual(seen, [(["1", "2"], [False, False], [[], []])])
+        self.assertEqual([channel.active for channel in found], [True, False])
+
+    def test_chosen_rate_and_binning_reach_the_opened_camera(self):
+        """Settings the callback writes are the ones the first camera opens with.
+
+        Args: None.
+        Returns: None.
+        """
+        from fake_pyspin import binning_nodes
+        cams = self.system.camera_list.cameras
+        for cam in cams:
+            cam.nodemap.nodes.update(binning_nodes())
+
+        def choose(found):
+            """Pick 12 fps and 2 × 2 binning for every camera, as the dialog would.
+
+            Args: found is the list of detected channels.
+            Returns: None.
+            """
+            for channel in found:
+                channel.settings = replace(channel.settings, fps=12.0, binning=2)
+
+        found = channels.open_camera_channels(self.log, choose=choose)
+        self.channels.extend(found)
+        self.assertEqual([(channel.settings.fps, channel.settings.binning) for channel in found],
+                         [(12.0, 2), (12.0, 2)])
+        nodes = cams[0].nodemap.nodes
+        self.assertEqual(nodes["AcquisitionFrameRate"].value, 12.0)
+        self.assertEqual((nodes["BinningHorizontal"].value, nodes["Width"].value,
+                          nodes["Height"].value), (2, 1536, 1024))
+        self.assertTrue(self.log.has("Resolution: 1536 × 1024 (binned 2 × 2)"))
+        self.assertEqual(cams[1].calls, [])

@@ -19,10 +19,11 @@ import threading
 import time
 import unittest
 import urllib.error
+from dataclasses import fields
 from types import SimpleNamespace
 from unittest import mock
 
-from espi_live import control
+from espi_live import control, daq
 from espi_live.engine import Settings
 
 
@@ -48,6 +49,7 @@ class FakeBackend:
         self.commands = []  # (index, name, payload) passed to command()
         self.log_lines = ["one", "two", "three"]
         self.update_calls = []  # action names passed to update_action()
+        self.daq_calls = []  # (action, arguments) passed to daq_action()
         self.fail = None  # exception raised by every call when set
 
     def _check(self):
@@ -171,6 +173,17 @@ class FakeBackend:
         self._check()
         self.update_calls.append(name)
         return {"started": name}
+
+    def daq_action(self, action, **arguments):
+        """Record a DAQ action.
+
+        Args: action is a control.DAQ_ACTIONS name; arguments are its
+            coerced values (plus camera_index for attach).
+        Returns: A small result dict.
+        """
+        self._check()
+        self.daq_calls.append((action, dict(arguments)))
+        return {"ran": action}
 
 
 def response_of(raw):
@@ -314,6 +327,170 @@ class CoercionTests(unittest.TestCase):
                 control.coerce_setting("exposure_us", value)
         with self.assertRaises(control.ControlError):
             control.coerce_setting("gamma", float("nan"))
+
+
+class DaqCoercionTests(unittest.TestCase):
+    """Value coercion for NI DAQ settings and DAQ action arguments."""
+
+    def test_daq_schema_covers_every_daq_settings_field(self):
+        """DAQ_SETTING_TYPES names every DaqSettings field with its type.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertEqual(set(control.DAQ_SETTING_TYPES),
+                         {field.name for field in fields(daq.DaqSettings)})
+        self.assertEqual(control.DAQ_SETTING_TYPES["piezo_on"], "bool")
+        self.assertEqual(control.DAQ_SETTING_TYPES["piezo_mode"], "str")
+        self.assertEqual(control.DAQ_SETTING_TYPES["generator_frequency_hz"], "float")
+
+    def test_daq_bools_accept_words_numbers_and_reject_garbage(self):
+        """DAQ bool fields take true/false words, 0/1 and real bools only.
+
+        Args: None.
+        Returns: None.
+        """
+        for value, expected in (("true", True), (" On ", True), (1, True),
+                                (True, True), ("no", False), (0, False),
+                                (False, False)):
+            self.assertIs(control.coerce_daq_setting("piezo_on", value), expected)
+        for value in ("maybe", 2, 1.0, None):
+            with self.assertRaises(control.ControlError) as raised:
+                control.coerce_daq_setting("piezo_on", value)
+            self.assertEqual(str(raised.exception), "piezo_on must be true or false")
+            self.assertEqual(raised.exception.status, 400)
+
+    def test_daq_text_fields_need_a_non_empty_string(self):
+        """DAQ text fields take a non-empty string; empty text and numbers fail.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertEqual(control.coerce_daq_setting("piezo_mode", "triangle"),
+                         "triangle")
+        for value in ("", 5, None):
+            with self.assertRaises(control.ControlError) as raised:
+                control.coerce_daq_setting("piezo_mode", value)
+            self.assertEqual(str(raised.exception), "piezo_mode must be text")
+
+    def test_daq_numbers_accept_numbers_and_numeric_strings(self):
+        """DAQ number fields become floats; junk and non-finite values fail.
+
+        Args: None.
+        Returns: None.
+        """
+        result = control.coerce_daq_setting("generator_frequency_hz", 1000)
+        self.assertEqual(result, 1000.0)
+        self.assertIsInstance(result, float)
+        self.assertEqual(control.coerce_daq_setting("piezo_voltage_v", "0.25"), 0.25)
+        for value in (True, None, [1], "loud"):
+            with self.assertRaises(control.ControlError) as raised:
+                control.coerce_daq_setting("piezo_voltage_v", value)
+            self.assertEqual(str(raised.exception), "piezo_voltage_v must be a number")
+        for value in (float("nan"), "inf"):
+            with self.assertRaises(control.ControlError) as raised:
+                control.coerce_daq_setting("piezo_voltage_v", value)
+            self.assertEqual(str(raised.exception),
+                             "piezo_voltage_v must be a finite number")
+
+    def test_coerce_daq_settings_coerces_every_field(self):
+        """A settings object comes back with each value coerced to its field.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertEqual(
+            control.coerce_daq_settings({"piezo_on": "yes", "piezo_voltage_v": "2",
+                                         "piezo_mode": "hold"}),
+            {"piezo_on": True, "piezo_voltage_v": 2.0, "piezo_mode": "hold"})
+        self.assertEqual(control.coerce_daq_settings({}), {})
+
+    def test_coerce_daq_settings_refuses_unknown_fields_and_non_objects(self):
+        """Unknown names are refused (first in sorted order) with the valid names.
+
+        Args: None.
+        Returns: None.
+        """
+        with self.assertRaises(control.ControlError) as raised:
+            control.coerce_daq_settings({"piezo_on": True, "zoom": 1, "brightness": 2})
+        message = str(raised.exception)
+        self.assertTrue(message.startswith("unknown DAQ setting 'brightness'; names: "))
+        self.assertIn("generator_frequency_hz", message)
+        self.assertEqual(raised.exception.status, 400)
+        for value in (["piezo_on"], "piezo_on=true", None):
+            with self.assertRaises(control.ControlError) as raised:
+                control.coerce_daq_settings(value)
+            self.assertEqual(str(raised.exception),
+                             '"settings" must be an object of DAQ settings')
+
+    def test_text_arguments_are_stripped_and_must_not_be_blank(self):
+        """A device name is stripped; blank or non-text names are refused.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertEqual(control._coerce_daq_argument("text", "  Dev1 ", "connect", "device"),
+                         "Dev1")
+        for value in ("", "   ", 5, None):
+            with self.assertRaises(control.ControlError) as raised:
+                control._coerce_daq_argument("text", value, "connect", "device")
+            self.assertEqual(str(raised.exception),
+                             'connect needs device as text, for example "Simulated"')
+
+    def test_settings_arguments_are_coerced_as_daq_settings(self):
+        """A settings argument goes through coerce_daq_settings.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertEqual(
+            control._coerce_daq_argument("settings", {"generator_on": "off"}, "apply",
+                                         "settings"),
+            {"generator_on": False})
+        with self.assertRaises(control.ControlError):
+            control._coerce_daq_argument("settings", {"bogus": 1}, "apply", "settings")
+
+    def test_number_arguments_must_be_finite(self):
+        """Volts become a float; bools, junk and non-finite values are refused.
+
+        Args: None.
+        Returns: None.
+        """
+        self.assertEqual(control._coerce_daq_argument("number", 2, "step", "volts"), 2.0)
+        self.assertEqual(control._coerce_daq_argument("number", "-0.5", "step", "volts"),
+                         -0.5)
+        for value in (True, None, {"v": 1}, "high", "nan", float("inf")):
+            with self.assertRaises(control.ControlError) as raised:
+                control._coerce_daq_argument("number", value, "step", "volts")
+            self.assertEqual(str(raised.exception),
+                             "step needs volts as a finite number")
+
+    def test_flag_arguments_take_bools_and_words_only(self):
+        """A flag takes a bool or a true/false word; numbers and junk fail.
+
+        Args: None.
+        Returns: None.
+        """
+        for value, expected in ((True, True), (False, False), ("on", True),
+                                (" OFF ", False), ("1", True)):
+            self.assertIs(control._coerce_daq_argument("flag", value, "tune", "on"), expected)
+        for value in (1, 0, "maybe", None):
+            with self.assertRaises(control.ControlError) as raised:
+                control._coerce_daq_argument("flag", value, "tune", "on")
+            self.assertEqual(str(raised.exception), "tune needs on as true or false")
+        with self.assertRaises(control.ControlError) as raised:
+            control._coerce_daq_argument("flag", "maybe", "approve", "confirm")
+        self.assertEqual(str(raised.exception), "approve needs confirm as true or false")
+
+    def test_camera_arguments_pass_through_unchanged(self):
+        """A camera spec is left for _resolve to judge.
+
+        Args: None.
+        Returns: None.
+        """
+        for value in ("S1", 3, None, {"any": "thing"}):
+            self.assertEqual(control._coerce_daq_argument("camera", value, "attach", "camera"),
+                             value)
 
 
 class ClampingTests(ServiceTestCase):
@@ -711,6 +888,222 @@ class PostCommandTests(ServiceTestCase):
         self.assertEqual(code, 200)
         self.assertEqual(payload["camera"], 1)
         self.assertEqual(self.backend.commands, [(1, "reference", {})])
+
+
+class DaqServiceTests(ServiceTestCase):
+    """GET /daq reports the DAQ; POST /daq validates and runs DAQ actions."""
+
+    def post(self, body):
+        """Send one POST /daq through the service.
+
+        Args: body is the decoded request body.
+        Returns: (http status, payload).
+        """
+        return self.service.handle("POST", "/daq", {}, body)
+
+    def test_get_daq_returns_the_backend_state(self):
+        """GET /daq wraps the backend's DAQ description with ok.
+
+        Args: None.
+        Returns: None.
+        """
+        code, payload = self.service.handle("GET", "/daq", {}, None)
+        self.assertEqual(code, 200)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["connected"])
+        self.assertEqual(payload["summary"], "Not connected")
+
+    def test_actions_without_arguments_reach_the_backend(self):
+        """scan, zero, self_test and detach run with no arguments.
+
+        Args: None.
+        Returns: None.
+        """
+        for name in ("scan", "zero", "self_test", "detach"):
+            code, payload = self.post({"action": name})
+            self.assertEqual(code, 200)
+            self.assertEqual(payload, {"ok": True, "action": name,
+                                       "result": {"ran": name}})
+        self.assertEqual(self.backend.daq_calls,
+                         [("scan", {}), ("zero", {}), ("self_test", {}),
+                          ("detach", {})])
+
+    def test_arguments_are_coerced_before_the_backend_sees_them(self):
+        """Each action's arguments arrive coerced to their kinds.
+
+        Args: None.
+        Returns: None.
+        """
+        bodies = [
+            {"action": "connect", "device": "  Simulated "},
+            {"action": "apply", "settings": {"piezo_on": "true",
+                                             "piezo_voltage_v": "1.5"}},
+            {"action": "step", "volts": "0.25"},
+            {"action": "checklist", "settings": {"generator_on": 0}},
+            {"action": "checklist"},
+            {"action": "approve", "confirm": True},
+            {"action": "tune", "on": "off"},
+        ]
+        for body in bodies:
+            code, _ = self.post(body)
+            self.assertEqual(code, 200, body)
+        self.assertEqual(self.backend.daq_calls, [
+            ("connect", {"device": "Simulated"}),
+            ("apply", {"settings": {"piezo_on": True, "piezo_voltage_v": 1.5}}),
+            ("step", {"volts": 0.25}),
+            ("checklist", {"settings": {"generator_on": False}}),
+            ("checklist", {}),
+            ("approve", {"confirm": True}),
+            ("tune", {"on": False}),
+        ])
+
+    def test_attach_resolves_the_camera(self):
+        """attach picks the displayed camera by default, else index, serial or label.
+
+        Args: None.
+        Returns: None.
+        """
+        for spec, index in ((None, 0), (1, 1), ("S1", 1), ("ch1", 1), ("0", 0)):
+            body = {"action": "attach"}
+            if spec is not None:
+                body["camera"] = spec
+            code, payload = self.post(body)
+            self.assertEqual(code, 200, spec)
+            self.assertEqual(payload["action"], "attach")
+            # The backend gets only the resolved position, never the raw selector.
+            self.assertEqual(self.backend.daq_calls[-1], ("attach", {"camera_index": index}))
+
+    def test_attach_to_an_unknown_camera_is_404(self):
+        """An attach camera that matches nothing is refused with the choices.
+
+        Args: None.
+        Returns: None.
+        """
+        code, payload = self.post({"action": "attach", "camera": "S9"})
+        self.assertEqual(code, 404)
+        self.assertIn("no camera matches 'S9'", payload["error"])
+        self.assertIn("0:S0, 1:S1", payload["error"])
+        self.assertEqual(self.backend.daq_calls, [])
+
+    def test_only_attach_takes_a_camera(self):
+        """A camera on any other action is refused before it runs.
+
+        Args: None.
+        Returns: None.
+        """
+        code, payload = self.post({"action": "step", "volts": 0.1, "camera": 1})
+        self.assertEqual(code, 400)
+        self.assertEqual(payload["error"], "only attach takes camera")
+        self.assertEqual(self.backend.daq_calls, [])
+
+    def test_missing_required_arguments_are_named(self):
+        """Each action with a required argument says which one is missing.
+
+        Args: None.
+        Returns: None.
+        """
+        for name, key in (("connect", "device"), ("apply", "settings"),
+                          ("step", "volts"), ("approve", "confirm"),
+                          ("tune", "on")):
+            code, payload = self.post({"action": name})
+            self.assertEqual(code, 400, name)
+            self.assertEqual(payload["error"],
+                             f"{name} needs {key!r}; GET / describes the DAQ actions")
+        self.assertEqual(self.backend.daq_calls, [])
+
+    def test_unknown_or_missing_action_lists_the_choices(self):
+        """An unknown or absent action is refused with the sorted action names.
+
+        Args: None.
+        Returns: None.
+        """
+        choices = ", ".join(sorted(control.DAQ_ACTIONS))
+        code, payload = self.post({"action": "explode"})
+        self.assertEqual(code, 400)
+        self.assertEqual(payload["error"],
+                         f"unknown DAQ action 'explode'; actions: {choices}")
+        code, payload = self.post({})
+        self.assertEqual(code, 400)
+        self.assertEqual(payload["error"],
+                         f"unknown DAQ action None; actions: {choices}")
+        self.assertEqual(self.backend.daq_calls, [])
+
+    def test_body_must_be_an_object(self):
+        """A list body is refused.
+
+        Args: None.
+        Returns: None.
+        """
+        code, payload = self.post(["scan"])
+        self.assertEqual(code, 400)
+        self.assertEqual(payload["error"], "the body must be a JSON object")
+
+    def test_bad_argument_values_are_refused_before_the_backend(self):
+        """Wrong types, unknown settings and non-finite volts are all 400s.
+
+        Args: None.
+        Returns: None.
+        """
+        cases = [
+            ({"action": "connect", "device": 5},
+             'connect needs device as text, for example "Simulated"'),
+            ({"action": "apply", "settings": {"bogus": 1}},
+             "unknown DAQ setting 'bogus'"),
+            ({"action": "apply", "settings": {"piezo_on": "maybe"}},
+             "piezo_on must be true or false"),
+            ({"action": "apply", "settings": [1, 2]},
+             '"settings" must be an object of DAQ settings'),
+            ({"action": "checklist", "settings": {"piezo_limit_v": "nan"}},
+             "piezo_limit_v must be a finite number"),
+            ({"action": "step", "volts": "nan"},
+             "step needs volts as a finite number"),
+            ({"action": "tune", "on": 1}, "tune needs on as true or false"),
+            ({"action": "approve", "confirm": "perhaps"}, "true or false"),
+        ]
+        for body, error in cases:
+            code, payload = self.post(body)
+            self.assertEqual(code, 400, body)
+            self.assertIn(error, payload["error"])
+        self.assertEqual(self.backend.daq_calls, [])
+
+    def test_backend_refusals_keep_their_status(self):
+        """A 409 from the backend (e.g. the checklist not ticked) reaches the client.
+
+        Args: None.
+        Returns: None.
+        """
+        self.backend.fail = control.ControlError(
+            "tick off the safety checklist first", 409)
+        code, payload = self.post({"action": "apply", "settings": {"piezo_on": True}})
+        self.assertEqual(code, 409)
+        self.assertEqual(payload["error"], "tick off the safety checklist first")
+
+    def test_unexpected_backend_errors_report_500(self):
+        """A crash inside the backend becomes a 500 naming the exception.
+
+        Args: None.
+        Returns: None.
+        """
+        self.backend.fail = RuntimeError("device unplugged")
+        code, payload = self.post({"action": "zero"})
+        self.assertEqual(code, 500)
+        self.assertEqual(payload["error"], "RuntimeError: device unplugged")
+        code, payload = self.service.handle("GET", "/daq", {}, None)
+        self.assertEqual(code, 500)
+
+    def test_daq_over_the_http_handler(self):
+        """GET and POST /daq answer through the HTTP handler too.
+
+        Args: None.
+        Returns: None.
+        """
+        code, payload = run_handler("GET", "/daq/", service=self.service)
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["summary"], "Not connected")
+        code, payload = run_handler("POST", "/daq", {"action": "step", "volts": 0.5},
+                                    service=self.service)
+        self.assertEqual((code, payload["result"]), (200, {"ran": "step"}))
+        self.assertEqual(self.backend.daq_calls, [("step", {"volts": 0.5})])
 
 
 class LogTests(ServiceTestCase):
@@ -1426,8 +1819,8 @@ def parse_client(argv):
     return parser.parse_args(argv)
 
 
-class ClientActionTests(unittest.TestCase):
-    """The terminal actions, with the server answers faked."""
+class ClientTestCase(unittest.TestCase):
+    """Shared setup for the terminal actions: faked discovery, requests, stdout."""
 
     def setUp(self):
         """Stub discovery and requests, and capture stdout.
@@ -1453,6 +1846,19 @@ class ClientActionTests(unittest.TestCase):
         Returns: The text printed so far.
         """
         return self.stdout.getvalue()
+
+    def clear_output(self):
+        """Forget the stdout captured so far.
+
+        Args: None.
+        Returns: None.
+        """
+        self.stdout.seek(0)
+        self.stdout.truncate(0)
+
+
+class ClientActionTests(ClientTestCase):
+    """The terminal actions, with the server answers faked."""
 
     def test_status_plain_and_json(self):
         """status prints a compact list, or raw JSON with --json.
@@ -1679,6 +2085,314 @@ class ClientActionTests(unittest.TestCase):
                 parse_client(["control", "set", "gain_db=5", "--camera", "1"]))
         self.assertEqual(code, 1)
         self.assertIn("error: camera 1 is off", stderr.getvalue())
+
+
+class UpdateClientTests(ClientTestCase):
+    """The terminal's update action, with the server answers faked."""
+
+    def test_update_by_itself_shows_the_state(self):
+        """update GETs /update and prints the builds and the update flags.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {
+            "ok": True, "current": 7, "latest": 9, "label": "build 9",
+            "downloaded": True, "busy": False, "downloading": False,
+            "progress": [0, 0], "unavailable": None, "recording": True})
+        self.assertEqual(control.run_cli(parse_client(["control", "update"])), 0)
+        self.assertEqual(self.requested.call_args.args, (8364, "GET", "/update"))
+        self.assertEqual(self.output(),
+                         "build 7; newest known: build 9\n"
+                         "downloaded: yes  busy: no  recording: yes\n")
+
+    def test_update_state_says_why_updating_is_unavailable(self):
+        """With no known build and updating unavailable, both are spelled out.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {
+            "ok": True, "current": 7, "latest": None, "label": None,
+            "downloaded": False, "busy": True, "downloading": True,
+            "progress": [1, 4], "unavailable": "running from source",
+            "recording": False})
+        self.assertEqual(control.run_cli(parse_client(["control", "update"])), 0)
+        self.assertEqual(self.output(),
+                         "build 7; newest known: none\n"
+                         "updating unavailable: running from source\n"
+                         "downloaded: no  busy: yes  recording: no\n")
+
+    def test_update_action_posts_and_reports_what_started(self):
+        """update ACTION POSTs the action and prints what the app started.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {"ok": True, "action": "install",
+                                             "result": {"started": "install"}})
+        code = control.run_cli(parse_client(["control", "update", "install"]))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.requested.call_args.args,
+                         (8364, "POST", "/update", {"action": "install"}))
+        self.assertEqual(self.output(), "update install: started install\n")
+
+    def test_update_prints_raw_json_when_asked(self):
+        """update --json prints the full response, with or without an action.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {"ok": True, "action": "check",
+                                             "result": {"started": "check"}})
+        self.assertEqual(control.run_cli(
+            parse_client(["control", "update", "check", "--json"])), 0)
+        self.assertEqual(json.loads(self.output())["result"], {"started": "check"})
+        self.clear_output()
+        self.requested.return_value = (200, {"ok": True, "current": 7})
+        self.assertEqual(control.run_cli(
+            parse_client(["control", "update", "--json"])), 0)
+        self.assertEqual(json.loads(self.output()), {"ok": True, "current": 7})
+
+    def test_update_refusal_exits_1(self):
+        """A refused update action exits 1 with the server's reason on stderr.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.side_effect = control.ControlClientError(
+            "a recording is running")
+        stderr = io.StringIO()
+        with mock.patch.object(control.sys, "stderr", stderr):
+            code = control.run_cli(parse_client(["control", "update", "install"]))
+        self.assertEqual(code, 1)
+        self.assertIn("error: a recording is running", stderr.getvalue())
+
+    def test_update_rejects_unknown_actions(self):
+        """An unknown update action is an argument error (exit 2).
+
+        Args: None.
+        Returns: None.
+        """
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                parse_client(["control", "update", "reboot"])
+        self.assertEqual(raised.exception.code, 2)
+
+
+class DaqClientTests(ClientTestCase):
+    """The terminal's daq action and its verbs, with the server answers faked."""
+
+    def test_verbs_post_their_bodies(self):
+        """Each daq verb POSTs /daq with its action and arguments.
+
+        Args: None.
+        Returns: None.
+        """
+        cases = [
+            (["scan"], {"action": "scan"}),
+            (["connect", "Simulated"], {"action": "connect", "device": "Simulated"}),
+            (["apply", "piezo_on=true", "piezo_voltage_v=1.5"],
+             {"action": "apply",
+              "settings": {"piezo_on": "true", "piezo_voltage_v": "1.5"}}),
+            (["apply"], {"action": "apply", "settings": {}}),
+            (["zero"], {"action": "zero"}),
+            (["self-test"], {"action": "self_test"}),
+            (["step", "0.25"], {"action": "step", "volts": 0.25}),
+            (["step", "0"], {"action": "step", "volts": 0.0}),
+            (["attach"], {"action": "attach"}),
+            (["attach", "S1"], {"action": "attach", "camera": "S1"}),
+            (["detach"], {"action": "detach"}),
+            (["checklist", "generator_on=false"],
+             {"action": "checklist", "settings": {"generator_on": "false"}}),
+            (["checklist"], {"action": "checklist", "settings": {}}),
+            (["approve", "--yes"], {"action": "approve", "confirm": True}),
+            (["tune", "on"], {"action": "tune", "on": True}),
+            (["tune", "off"], {"action": "tune", "on": False}),
+        ]
+        for argv, body in cases:
+            with self.subTest(argv=argv):
+                self.requested.reset_mock()
+                self.requested.return_value = (200, {"ok": True,
+                                                     "action": body["action"],
+                                                     "result": {}})
+                code = control.run_cli(parse_client(["control", "daq", *argv]))
+                self.assertEqual(code, 0)
+                self.assertEqual(self.requested.call_args.args,
+                                 (8364, "POST", "/daq", body))
+
+    def test_action_prints_its_result_or_a_confirmation(self):
+        """A result is printed as key: value pairs; an empty one says what ran.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {
+            "ok": True, "action": "self_test",
+            "result": {"passed": True, "lines": ["AO 0 ok"]}})
+        self.assertEqual(control.run_cli(parse_client(["control", "daq", "self-test"])),
+                         0)
+        self.assertEqual(self.output(), "passed: True; lines: ['AO 0 ok']\n")
+        for result in ({}, None):
+            self.clear_output()
+            self.requested.return_value = (200, {"ok": True, "action": "zero",
+                                                 "result": result})
+            self.assertEqual(control.run_cli(parse_client(["control", "daq", "zero"])),
+                             0)
+            self.assertEqual(self.output(), "ran zero\n")
+
+    def test_checklist_prints_numbered_items_and_the_next_step(self):
+        """checklist lists the items now on screen and how to approve them.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {
+            "ok": True, "action": "checklist",
+            "result": {"shown": True,
+                       "items": ["Amplifiers are off", "AO 1 goes to EXT INPUT"],
+                       "settings": {}}})
+        self.assertEqual(control.run_cli(parse_client(["control", "daq", "checklist"])),
+                         0)
+        self.assertEqual(self.output(),
+                         "Safety checklist, now on the app's screen:\n"
+                         "  1. Amplifiers are off\n"
+                         "  2. AO 1 goes to EXT INPUT\n"
+                         "Check each one, then: espi_live control daq approve --yes\n")
+
+    def test_checklist_without_items_prints_the_result(self):
+        """A checklist answer with no items falls back to the plain result.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {"ok": True, "action": "checklist",
+                                             "result": {"shown": False, "items": []}})
+        self.assertEqual(control.run_cli(parse_client(["control", "daq", "checklist"])),
+                         0)
+        self.assertEqual(self.output(), "shown: False; items: []\n")
+
+    def test_action_prints_raw_json_when_asked(self):
+        """A daq verb with --json prints the full response.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {"ok": True, "action": "scan",
+                                             "result": {"devices": ["Dev1"]}})
+        self.assertEqual(control.run_cli(
+            parse_client(["control", "daq", "scan", "--json"])), 0)
+        self.assertEqual(json.loads(self.output())["result"], {"devices": ["Dev1"]})
+
+    def test_status_when_not_connected_suggests_the_simulator(self):
+        """daq by itself GETs /daq; with no device it suggests connecting.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {"ok": True, "connected": False,
+                                             "device": None})
+        self.assertEqual(control.run_cli(parse_client(["control", "daq"])), 0)
+        self.assertEqual(self.requested.call_args.args, (8364, "GET", "/daq"))
+        self.assertEqual(self.output(),
+                         "NI DAQ: not connected. `espi_live control daq connect "
+                         "Simulated` tries the controls without hardware.\n")
+
+    def test_status_when_connected_lists_outputs_checklist_settings_and_tune(self):
+        """An idle connected device shows its outputs, checklist, settings and tune.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {
+            "ok": True, "connected": True, "device": {"label": "Dev1 (USB-6251)"},
+            "active": False, "summary": "piezo hold 0.50 V",
+            "checklist_done": True, "checklist_pending": True,
+            "settings": {"piezo_on": True, "piezo_voltage_v": 0.5},
+            "tuning": {"on": True, "note": "settling"}})
+        self.assertEqual(control.run_cli(parse_client(["control", "daq"])), 0)
+        self.assertEqual(self.output(),
+                         "NI DAQ: Dev1 (USB-6251)  (idle)\n"
+                         "Outputs: piezo hold 0.50 V\n"
+                         "Safety checklist: ticked off for this connection; "
+                         "a checklist is on the app's screen\n"
+                         "piezo_on = True\n"
+                         "piezo_voltage_v = 0.5\n"
+                         "auto-tune: on (settling)\n")
+
+    def test_status_without_settings_or_tune_says_so(self):
+        """An active device with nothing applied says so and omits auto-tune.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {
+            "ok": True, "connected": True, "device": {"label": "Simulated"},
+            "active": True, "summary": "all outputs at 0 V",
+            "checklist_done": False, "checklist_pending": False,
+            "settings": None, "tuning": {"on": False, "note": ""}})
+        self.assertEqual(control.run_cli(parse_client(["control", "daq"])), 0)
+        self.assertEqual(self.output(),
+                         "NI DAQ: Simulated\n"
+                         "Outputs: all outputs at 0 V\n"
+                         "Safety checklist: not ticked off; apply needs it "
+                         "(daq checklist, then daq approve --yes)\n"
+                         "settings: none applied since connecting or zeroing\n")
+
+    def test_status_shows_a_stopped_tune_note(self):
+        """A tune note is shown even when the auto-tune is off.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {
+            "ok": True, "connected": True, "device": {"label": "Simulated"},
+            "active": True, "summary": "", "checklist_done": True,
+            "settings": {}, "tuning": {"on": False, "note": "stopped: no fringes"}})
+        self.assertEqual(control.run_cli(parse_client(["control", "daq"])), 0)
+        self.assertTrue(self.output().endswith(
+            "settings: none applied since connecting or zeroing\n"
+            "auto-tune: off (stopped: no fringes)\n"))
+
+    def test_status_prints_raw_json_when_asked(self):
+        """daq --json prints the GET /daq response.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.return_value = (200, {"ok": True, "connected": False})
+        self.assertEqual(control.run_cli(parse_client(["control", "daq", "--json"])),
+                         0)
+        self.assertEqual(json.loads(self.output()), {"ok": True, "connected": False})
+
+    def test_refusal_exits_1(self):
+        """A refused daq action exits 1 with the server's reason on stderr.
+
+        Args: None.
+        Returns: None.
+        """
+        self.requested.side_effect = control.ControlClientError(
+            "no NI device is connected (the connect action)")
+        stderr = io.StringIO()
+        with mock.patch.object(control.sys, "stderr", stderr):
+            code = control.run_cli(parse_client(["control", "daq", "zero"]))
+        self.assertEqual(code, 1)
+        self.assertIn("error: no NI device is connected", stderr.getvalue())
+
+    def test_bad_verb_arguments_are_argument_errors(self):
+        """approve without --yes, tune maybe, step high and the like exit 2 unsent.
+
+        Args: None.
+        Returns: None.
+        """
+        for argv in (["approve"], ["tune", "maybe"], ["step", "high"],
+                     ["connect"], ["explode"]):
+            with self.subTest(argv=argv):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        parse_client(["control", "daq", *argv])
+                self.assertEqual(raised.exception.code, 2)
+        self.requested.assert_not_called()
 
 
 class CameraQueryTests(unittest.TestCase):
