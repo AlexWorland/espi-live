@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-11-29 — Live FLIR cameras on macOS, from source
+
+### Previous state
+
+- macOS was for development and demo mode only: the docs said FLIR made no macOS PySpin wheel, so no FLIR camera could be opened on a Mac.
+
+### Current state
+
+- An Apple-silicon Mac (macOS 14 or later) opens FLIR cameras from a source checkout. FLIR's macOS PySpin wheels were inside `Spinnaker-4.4.0.246.dmg` all along; the private SDK repo now holds `spinnaker-4.4/macos-arm64/` (the cp312 wheel, the Spinnaker libraries and the GenTL producer, copied unchanged from the dmg).
+- `scripts/macos/setup_espi_live.sh` sets a checkout up once, without an administrator password: it fetches only that folder into `third_party/`, installs `libomp`, `libusb` and `ffmpeg@6` with Homebrew, makes a Python 3.12 `.venv` (an existing one on another Python stops it unless `--recreate-venv`, which moves it aside), installs PySpin, then runs `--check` and lists the FLIR cameras without opening one. A `third_party/` that is not its own `espi-live-sdk` clone stops it, and later pulls there fetch only the macOS files (`lfs.fetchinclude`). `.venv.old-*` is git-ignored. Start the app with `./run.sh` as before.
+- A new `spinnaker_runtime.py` loads the SDK copy before PySpin is imported and sets `SPINNAKER_GENTL64_CTI` when it is missing, so the camera works however the app is started. A FLIR install in `/usr/local/lib` is used only when the copy is absent (the copy is exactly the SDK the wheel was built for). A Python without PySpin (another `.venv`) is told it needs the 3.12 one. When the files are missing, still Git LFS pointers, or a Homebrew library is absent, the log says what to run and the app continues without FLIR cameras.
+- `--check` on macOS adds where the Spinnaker libraries came from (`Spinnaker runtime: repo copy at …`).
+- Not changed: Windows and Linux behaviour, the release builds (still Windows only; the macOS app download, when built, stays demo-only), defaults (8000 µs, 0 dB, 30 fps, recording). NI DAQ outputs are not available on macOS (no NI driver). Intel Macs are not supported (the wheel is arm64 only).
+- Tests: the fake PySpin's nodes gained `GetInc`, which `set_int` has called since the frame-buffer change; that had broken 46 camera, channel and engine tests on main. Two stale assertions were updated to the current behaviour (OldestFirst buffering; `--daq-checklist-done` accepted and ignored). The multi-camera and profile window tests no longer reach a real PySpin through deferred camera opens.
+- Verified on an M5 Max Mac with no camera attached: the setup script end to end, PySpin 4.4.0.246 loading from the copy, 0 cameras listed, `--check`, and demo mode. Not verified: a live FLIR camera on macOS.
+
 ## 2026-11-29 — One frame rate for every camera, one Piezo on switch, frame buffers
 
 ### Previous state

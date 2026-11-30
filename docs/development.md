@@ -21,7 +21,18 @@ From a checkout: `PYTHONPATH=src python -m espi_live [--demo]` (on Windows, `set
 
 The FLIR Spinnaker SDK (installers, PySpin wheels, docs and official Examples) is not part of this public repository. Lab members with access clone the private SDK repository into `third_party/`, where the scripts and docs expect it: `git clone git@github.com:AlexWorland/espi-live-sdk.git third_party`.
 
-`.venv` (Python 3.14, the packages in `requirements.txt`) is only for camera-free work on a Mac. There is no macOS PySpin wheel, so the camera path runs only on the Windows camera PC (SDK 4.4, Python 3.12).
+### Mac setup
+
+An Apple-silicon Mac (macOS 14 or later) runs the camera path from source with Python 3.12, like the camera PC. Run `scripts/macos/setup_espi_live.sh` once from the checkout, then `./run.sh`. The script needs Homebrew, Git LFS and read access to the private SDK repository, and no administrator password. It:
+
+1. clones `espi-live-sdk` into `third_party/` without its large files (a `third_party/` that is not its own `espi-live-sdk` clone stops it), sets `lfs.fetchinclude` there so later pulls fetch only the macOS files, then fetches `spinnaker-4.4/macos-arm64` (about 70 MB): FLIR's `cp312-macosx_14_0_arm64` PySpin wheel, the Spinnaker libraries and the GenTL producer, copied unchanged from `Spinnaker-4.4.0.246.dmg`;
+2. installs `libomp`, `libusb` and `ffmpeg@6` with Homebrew (the Spinnaker libraries link them; `ffmpeg@6` sits beside a newer `ffmpeg`);
+3. makes `.venv` with Python 3.12 (Homebrew `python@3.12`) and installs `requirements.txt` and the wheel. A `.venv` made with another Python stops it; `--recreate-venv` moves that one aside to `.venv.old-<version>`;
+4. runs `--check` and lists the FLIR cameras without opening one.
+
+FLIR's installer is not used. The wheel looks for the Spinnaker libraries in `/usr/local/lib`; `spinnaker_runtime.py` loads the copy in `third_party/` first (and sets `SPINNAKER_GENTL64_CTI`), so PySpin imports however the app is started. `ESPI_SPINNAKER_DIR` points it at another copy; a FLIR install in `/usr/local/lib` is used only when there is no copy, since the copy is exactly the SDK the wheel was built for. A Python without PySpin (the 3.14 dev `.venv`, say) is told it needs the 3.12 `.venv`. `--check` names the source (`Spinnaker runtime: repo copy at …`). Intel Macs are not supported (the wheel is arm64 only), and the NI DAQ outputs are not available on macOS (NI has no macOS NI-DAQmx driver).
+
+For camera-free work any Python with `requirements.txt` will do (the long-standing Mac `.venv` is 3.14), but PySpin needs 3.12.
 
 ### Camera-PC setup
 

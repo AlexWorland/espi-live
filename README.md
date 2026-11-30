@@ -1,6 +1,6 @@
 # ESPI live viewer
 
-A live viewer for ESPI (electronic speckle pattern interferometry). It shows a camera's speckle image and its differences in real time, so fringes from deformation or vibration appear as they happen. Written in Python with PySpin (FLIR Spinnaker), OpenCV and Qt (PySide6), with GPU display. The lab runs it on a Windows camera PC; on macOS, which has no PySpin wheel, it is used for development and demo mode.
+A live viewer for ESPI (electronic speckle pattern interferometry). It shows a camera's speckle image and its differences in real time, so fringes from deformation or vibration appear as they happen. Written in Python with PySpin (FLIR Spinnaker), OpenCV and Qt (PySide6), with GPU display. The lab runs it on a Windows camera PC; an Apple-silicon Mac runs it from source too, with a live FLIR camera or in demo mode.
 
 **[Download the latest release](https://github.com/AlexWorland/espi-live/releases/latest)** · [User guide](src/espi_live/user_guide.html) · [Development](docs/development.md) · [Changelog](CHANGELOG.md)
 
@@ -29,6 +29,8 @@ A live viewer for ESPI (electronic speckle pattern interferometry). It shows a c
 **Prebuilt (Windows):** download `espi-live-windows-x64.zip` from the [latest release](https://github.com/AlexWorland/espi-live/releases/latest) (no GitHub account needed), unzip it and run `espi-live.exe` inside the `espi-live` folder. Keep the folder together. It updates itself.
 
 **Camera PC from source:** double-click `scripts/windows/SETUP AND START ESPI.bat`. It installs Python 3.12 if needed, checks the packages and the Spinnaker SDK 4.4, then launches the app.
+
+**Mac from source (Apple silicon, macOS 14+):** run `scripts/macos/setup_espi_live.sh` once, then `./run.sh`. It needs read access to the private SDK repository and Homebrew, but no administrator password: it fetches FLIR's macOS Spinnaker files into `third_party/`, installs `libomp`, `libusb` and `ffmpeg@6`, and makes a Python 3.12 `.venv` with PySpin.
 
 **Without a camera** (any OS, from a checkout):
 
@@ -125,7 +127,7 @@ Log and capture uploads have no off switch. Details, schedules and the tokens in
 ```
 src/espi_live/     the application: engine thread, Qt UI, bundled user guide
 tests/             camera-free tests, held to 100% line coverage
-scripts/           camera-PC setup and launch helpers (Windows, Bash)
+scripts/           setup and launch helpers (Windows camera PC, macOS, Bash)
 docs/              camera, iPhone, LabVIEW and development notes
 ios/ESPICamera/    the ESPI Camera iPhone app
 experiments/       prototypes and older scripts, including a C++ viewer
