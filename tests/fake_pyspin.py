@@ -148,7 +148,9 @@ def default_nodes():
                                                   writable=False),
     }
     stream = {"StreamBufferHandlingMode": FakeNode(
-        entries={"NewestOnly": enum_entry(1)})}
+        entries={"NewestOnly": enum_entry(1), "OldestFirst": enum_entry(0)}),
+        "StreamBufferCountMode": FakeNode(entries={"Manual": enum_entry(1)}),
+        "StreamBufferCountManual": FakeNode(10, 1, 1000)}
     return nodes, stream
 
 
