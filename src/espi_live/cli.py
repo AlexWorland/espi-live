@@ -140,6 +140,10 @@ def self_check():
         pyspin = f"PySpin {load_pyspin().__file__}"
     except ImportError:
         pyspin = "PySpin not bundled (demo only)"
+    from espi_live.spinnaker_runtime import description
+    runtime = description()
+    if runtime:  # macOS only: where the Spinnaker libraries came from
+        pyspin += f"; Spinnaker runtime: {runtime}"
     from espi_live.capture import import_enumerator  # imports only; lists nothing
     from espi_live.daq import support_text  # imports pyLabLib; opens no device
     from espi_live.feedback import feedback_token

@@ -3591,7 +3591,11 @@ class MultiCameraTests(unittest.TestCase):
                 mock.patch.object(qt_app.updater, "UpdateWorker", FakeUpdateWorker),
                 mock.patch.object(qt_app.updater, "unavailable_reason",
                                   return_value="disabled in tests"),
-                mock.patch.object(paths, "OUTPUT_DIR", tmp.name)):
+                mock.patch.object(paths, "OUTPUT_DIR", tmp.name),
+                # camera-free: deferred opens of the listed FLIR serials must not
+                # reach a real PySpin (a set-up Mac or the camera PC has one)
+                mock.patch.object(camera, "load_pyspin",
+                                  side_effect=ImportError("PySpin is not used by these tests"))):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.log = FakeLog()
@@ -3941,7 +3945,11 @@ class ProfileWindowTests(unittest.TestCase):
                 mock.patch.object(qt_app.updater, "UpdateWorker", FakeUpdateWorker),
                 mock.patch.object(qt_app.updater, "unavailable_reason",
                                   return_value="disabled in tests"),
-                mock.patch.object(paths, "OUTPUT_DIR", tmp.name)):
+                mock.patch.object(paths, "OUTPUT_DIR", tmp.name),
+                # camera-free: deferred opens of the listed FLIR serials must not
+                # reach a real PySpin (a set-up Mac or the camera PC has one)
+                mock.patch.object(camera, "load_pyspin",
+                                  side_effect=ImportError("PySpin is not used by these tests"))):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.log = FakeLog()

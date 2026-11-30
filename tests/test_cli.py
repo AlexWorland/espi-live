@@ -16,7 +16,7 @@ import warnings
 from unittest import mock
 
 import espi_live
-from espi_live import camera, capture, cli, feedback, updater
+from espi_live import camera, capture, cli, feedback, spinnaker_runtime, updater
 
 
 @contextlib.contextmanager
@@ -298,6 +298,38 @@ class SelfCheckTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("feedback token: present", text)
         self.assertNotIn(secret, text)
+
+    def test_reports_spinnaker_runtime_on_macos(self):
+        """On macOS the check says where the Spinnaker libraries came from.
+
+        Args: None.
+        Returns: None.
+        """
+        fake = types.SimpleNamespace(__file__="/sdk/PySpin.py")
+        with mock.patch.object(cli.importlib, "import_module"), \
+                mock.patch.object(camera, "load_pyspin", return_value=fake), \
+                mock.patch.object(spinnaker_runtime, "description",
+                                  return_value="repo copy at /x/macos-arm64"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.self_check()
+        self.assertIn("PySpin /sdk/PySpin.py; Spinnaker runtime: repo copy at /x/macos-arm64",
+                      out.getvalue())
+
+    def test_no_runtime_part_off_macos(self):
+        """Windows and Linux checks print what they printed before.
+
+        Args: None.
+        Returns: None.
+        """
+        fake = types.SimpleNamespace(__file__="/sdk/PySpin.py")
+        with mock.patch.object(cli.importlib, "import_module"), \
+                mock.patch.object(camera, "load_pyspin", return_value=fake), \
+                mock.patch.object(spinnaker_runtime, "description", return_value=""):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.self_check()
+        self.assertNotIn("Spinnaker runtime", out.getvalue())
 
     def test_reports_demo_only_when_pyspin_missing(self):
         """A missing PySpin is not a failure; the check says demo only.
