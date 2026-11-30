@@ -20,12 +20,18 @@ the front end does the work. Engine calls (update_settings, request,
 status) are thread-safe by design and run on the server thread; anything
 that touches window widgets is marshaled to the GUI thread by the backend.
 
-The NI DAQ (the frequency generator and piezo driver on the NI USB device)
-has its own pair of endpoints: GET /daq reports the device, its settings,
-the safety checklist and the wiring; POST /daq runs the same actions the
-NI DAQ window offers (scan, connect, apply, zero, self-test, piezo step,
-Phase-view attach, auto-tune). DAQ settings are DaqSettings fields; every
-change is logged and the window's controls follow, like camera changes.
+The NI DAQ (the frequency generator and the two piezo drivers on the NI USB
+device) has its own pair of endpoints: GET /daq reports the device, its
+settings, the wiring and the piezos; POST /daq runs the same actions the NI
+DAQ window offers (scan, connect, apply, zero, self-test, piezo on/off). DAQ
+settings are DaqSettings fields; every change is logged and the window's
+controls follow, like camera changes.
+
+GET /acquisition reports the frame rate every FLIR and dummy-mode camera
+shares, the camera ceiling, Match rate's state, the frame-buffer size and each
+camera's camera, processed and capacity rates and dropped frames; POST
+/acquisition sets the shared rate, starts Match rate or sets the frame-buffer
+size (Auto or 4 GB, 2 GB, 1 GB, 512 MB per FLIR camera, kept between runs).
 
 GET /update reports the app's build and update state; POST /update checks
 for, downloads or installs a newer build, or restarts into a downloaded
@@ -94,21 +100,24 @@ DAQ_ACTIONS = {
     "zero": ("set every output to 0 V", {}),
     "self_test": ("step each analog output to 0.5 V and read it back; switch "
                   "the amplifiers off first", {}),
-    "step": ("hold the piezo at a level, in volts at the DAQ",
-             {"volts": ("number", True)}),
-    "attach": ("give the piezo to a camera's Phase view",
-               {"camera": ("camera", False)}),
-    "detach": ("take the piezo away from the Phase view", {}),
-    "checklist": ("show the NI DAQ safety checklist on the app's screen for "
-                  "these settings and return its items; ticking it on screen, "
-                  "or the approve action, arms the device and applies",
-                  {"settings": ("settings", False)}),
-    "approve": ("tick off the checklist that checklist put on screen (needs "
-                "confirm true: every item holds for this wiring), arm the "
-                "device and apply those settings",
-                {"confirm": ("flag", True)}),
-    "tune": ("start or stop the experimental piezo auto-tune",
-             {"on": ("flag", True)}),
+    "piezo": ("switch both piezos on (every assigned driver runs a 0-9.5 V "
+              "triangle at the frequency the shared frame rate needs) or off "
+              "(0 V); connects the saved device first when none is connected",
+              {"on": ("flag", True)}),
+}
+
+# The frame-rate and frame-buffer actions POST /acquisition runs, described
+# like DAQ_ACTIONS.
+ACQUISITION_ACTIONS = {
+    "rate": ("set the frame rate every FLIR and dummy-mode camera shares (the "
+             "piezo triangles follow it); clamped to the slowest camera's maximum",
+             {"fps": ("number", True)}),
+    "match": ("measure the rate processing keeps up with (a few seconds at the "
+              "cameras' highest common rate) and set every synced camera to 90% "
+              "of the slowest", {}),
+    "buffer": ("set each FLIR camera's frame-queue size: auto, 4GB, 2GB, 1GB or "
+               "512MB; kept between runs, used when a camera next opens",
+               {"size": ("text", True)}),
 }
 
 # The update actions POST /update runs: description per action name.
@@ -255,37 +264,38 @@ def coerce_daq_settings(values):
             for name, value in values.items()}
 
 
-def _coerce_daq_argument(kind, value, action):
-    """Coerce one DAQ action argument.
+def _coerce_daq_argument(kind, value, action, key=""):
+    """Coerce one DAQ or acquisition action argument.
 
-    Args: kind is the validator name from DAQ_ACTIONS; value is the decoded
-        JSON value; action is the action's name, for error messages.
+    Args: kind is the validator name from DAQ_ACTIONS or ACQUISITION_ACTIONS;
+        value is the decoded JSON value; action is the action's name and key
+        the argument's, for error messages.
     Returns: The coerced value. Raises ControlError (HTTP 400) when the
         value does not fit.
     """
     if kind == "text":
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        raise ControlError(f"{action} needs device as text, for example "
-                           '"Simulated"')
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool) \
+                and str(value).strip():
+            return str(value).strip()
+        raise ControlError(f"{action} needs {key or 'its argument'} as text")
     if kind == "settings":
         return coerce_daq_settings(value)
     if kind == "number":
         if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-            raise ControlError(f"{action} needs volts as a finite number")
+            raise ControlError(f"{action} needs {key} as a finite number")
         try:
             number = float(value)
         except ValueError:
-            raise ControlError(f"{action} needs volts as a finite number") from None
+            raise ControlError(f"{action} needs {key} as a finite number") from None
         if not math.isfinite(number):
-            raise ControlError(f"{action} needs volts as a finite number")
+            raise ControlError(f"{action} needs {key} as a finite number")
         return number
     if kind == "flag":
         if isinstance(value, bool):
             return value
         if isinstance(value, str) and value.strip().lower() in _BOOL_WORDS:
             return _BOOL_WORDS[value.strip().lower()]
-        raise ControlError(f"{action} needs on as true or false")
+        raise ControlError(f"{action} needs {key or 'on'} as true or false")
     return value  # "camera": any JSON value; _resolve() reports bad ones
 
 
@@ -398,6 +408,8 @@ class ControlService:
                     return 200, self._log(query)
                 if route == "/daq":
                     return 200, self._daq()
+                if route == "/acquisition":
+                    return 200, {"ok": True, **self.backend.acquisition()}
                 if route == "/update":
                     return 200, {"ok": True, **self.backend.update_state()}
             elif method == "POST":
@@ -407,6 +419,8 @@ class ControlService:
                     return 200, self._post_command(body)
                 if route == "/daq":
                     return 200, self._post_daq(body)
+                if route == "/acquisition":
+                    return 200, self._post_acquisition(body)
                 if route == "/update":
                     return 200, self._post_update(body)
             else:
@@ -445,10 +459,14 @@ class ControlService:
                                    " settings; camera is optional"),
                 "POST /command": ('{"command": "reference", "camera": N} runs a'
                                   " one-shot command"),
-                "GET /daq": ("the NI DAQ: device, settings, checklist, wiring "
+                "GET /daq": ("the NI DAQ: device, settings, wiring, the piezos "
                              "and what the outputs produce"),
-                "POST /daq": ('{"action": "apply", "settings": {"piezo_on": '
-                              'true}} runs a DAQ action'),
+                "POST /daq": ('{"action": "piezo", "on": true} runs a DAQ action; '
+                              "actions: " + ", ".join(DAQ_ACTIONS)),
+                "GET /acquisition": ("the shared frame rate, Match rate, the frame "
+                                     "buffers and every camera's rates"),
+                "POST /acquisition": ('{"action": "rate", "fps": 13} sets the shared '
+                                      "rate; actions: " + ", ".join(ACQUISITION_ACTIONS)),
                 "GET /update": "the app's build, the newest known build and the update state",
                 "POST /update": ('{"action": "install"} checks, downloads, or '
                                  "restarts into a newer build; actions: "
@@ -460,6 +478,10 @@ class ControlService:
             "daq": {
                 "settings": DAQ_SETTING_TYPES,
                 "actions": {name: text for name, (text, _) in DAQ_ACTIONS.items()},
+            },
+            "acquisition": {
+                "actions": {name: text for name, (text, _) in
+                            ACQUISITION_ACTIONS.items()},
             },
         }
 
@@ -478,6 +500,7 @@ class ControlService:
                              if channel["displayed"]), None),
             "channels": [self._channel_detail(channel) for channel in channels],
             "daq": self.backend.daq_summary(),
+            "acquisition": self.backend.acquisition(),
         }
 
     def _channel_detail(self, base):
@@ -610,9 +633,7 @@ class ControlService:
     def _post_daq(self, body):
         """Run one NI DAQ action.
 
-        Args: body carries "action", that action's arguments, and for attach
-            an optional "camera" selecting the target (a position, a serial
-            or a label; default the displayed one).
+        Args: body carries "action" and that action's arguments.
         Returns: The payload for POST /daq.
         """
         if not isinstance(body, dict):
@@ -622,8 +643,6 @@ class ControlService:
         if name not in DAQ_ACTIONS:
             raise ControlError(f"unknown DAQ action {name!r}; actions: "
                                + ", ".join(sorted(DAQ_ACTIONS)))
-        if "camera" in payload and name != "attach":
-            raise ControlError("only attach takes camera")
         arguments = {}
         for key, (kind, required) in DAQ_ACTIONS[name][1].items():
             if key not in payload:
@@ -631,10 +650,38 @@ class ControlService:
                     raise ControlError(f"{name} needs {key!r}; GET / describes "
                                        "the DAQ actions")
                 continue
-            arguments[key] = _coerce_daq_argument(kind, payload[key], name)
-        if name == "attach":
-            arguments["camera_index"] = self._resolve(payload.get("camera"))["index"]
+            arguments[key] = _coerce_daq_argument(kind, payload[key], name, key)
         result = self.backend.daq_action(name, **arguments)
+        return {"ok": True, "action": name, "result": result}
+
+    def _post_acquisition(self, body):
+        """Run one frame-rate or frame-buffer action.
+
+        Args: body carries "action" (an ACQUISITION_ACTIONS key) and that
+            action's arguments.
+        Returns: The payload for POST /acquisition.
+        """
+        if not isinstance(body, dict):
+            raise ControlError("the body must be a JSON object")
+        payload = dict(body)
+        name = payload.pop("action", None)
+        if name not in ACQUISITION_ACTIONS:
+            raise ControlError(f"unknown acquisition action {name!r}; actions: "
+                               + ", ".join(sorted(ACQUISITION_ACTIONS)))
+        accepted = ACQUISITION_ACTIONS[name][1]
+        extra = sorted(set(payload) - set(accepted))
+        if extra:
+            raise ControlError(f"{name} does not take {extra[0]!r}; accepted: "
+                               + (", ".join(sorted(accepted)) or "nothing"))
+        arguments = {}
+        for key, (kind, required) in accepted.items():
+            if key not in payload:
+                if required:
+                    raise ControlError(f"{name} needs {key!r}; GET / describes the "
+                                       "acquisition actions")
+                continue
+            arguments[key] = _coerce_daq_argument(kind, payload[key], name, key)
+        result = self.backend.acquisition_action(name, **arguments)
         return {"ok": True, "action": name, "result": result}
 
     def _post_update(self, body):
@@ -1002,6 +1049,7 @@ def add_parser(parser):
     log.add_argument("--port", type=int, default=None, help=argparse.SUPPRESS)
     log.set_defaults(handler=_run_log)
     _add_daq_parser(actions)
+    _add_acquisition_parser(actions)
     update = actions.add_parser(
         "update", help="show the update state, or check, download, install or restart")
     update.add_argument("update_action", nargs="?", default=None,
@@ -1061,29 +1109,31 @@ def _add_daq_parser(actions):
     verb("zero", "set every output to 0 V", {"action": "zero"})
     verb("self-test", "step each analog output and read it back",
          {"action": "self_test"})
-    step = verb("step", "hold the piezo at a level, in volts at the DAQ",
-                {"action": "step"})
-    step.add_argument("volts", type=float, metavar="VOLTS",
-                      help="the level to hold (at most the piezo safety limit)")
-    attach = verb("attach", "give the piezo to a camera's Phase view",
-                  {"action": "attach"})
-    attach.add_argument("camera", nargs="?", default=None, metavar="CAMERA",
-                        help="camera by index, serial or label (default: the "
-                             "displayed one)")
-    verb("detach", "take the piezo away from the Phase view",
-         {"action": "detach"})
-    checklist = verb("checklist", "show the safety checklist on the app's screen",
-                     {"action": "checklist"})
-    checklist.add_argument("changes", nargs="*", type=_change, metavar="KEY=VALUE",
-                           help="DaqSettings fields to show it for (default: the "
-                                "settings as they are)")
-    approve = verb("approve", "tick off the shown checklist, arm and apply",
-                   {"action": "approve"})
-    approve.add_argument("--yes", action="store_true", required=True,
-                         help="every checklist item (daq checklist) holds for this wiring")
-    tune = verb("tune", "start or stop the experimental piezo auto-tune",
-                {"action": "tune"})
-    tune.add_argument("state", choices=("on", "off"), metavar="on|off")
+    piezo = verb("piezo", "switch both piezos on (0-9.5 V triangles at the shared "
+                          "frame rate's frequency) or off", {"action": "piezo"})
+    piezo.add_argument("state", choices=("on", "off"), metavar="on|off")
+
+
+def _add_acquisition_parser(actions):
+    """Add the "acquisition" action to cli.py's control parser.
+
+    Args: actions is the control parser's action subparsers.
+    Returns: None.
+    """
+    parser = actions.add_parser(
+        "acquisition", help="shared frame rate, Match rate and frame buffers "
+                            "(status by itself)")
+    _daq_flags(parser)
+    parser.set_defaults(handler=_run_acquisition, acquisition_verb="")
+    verbs = parser.add_subparsers(dest="acquisition_verb", metavar="ACQUISITION ACTION")
+    rate = verbs.add_parser("rate", help="set the shared frame rate")
+    rate.add_argument("fps", type=float, metavar="FPS")
+    match = verbs.add_parser("match", help="measure and set the rate processing keeps up with")
+    buffer = verbs.add_parser("buffer", help="set each FLIR camera's frame-queue size")
+    buffer.add_argument("size", metavar="SIZE", help="auto, 4GB, 2GB, 1GB or 512MB")
+    for sub in (rate, match, buffer):
+        _daq_flags(sub)
+        sub.set_defaults(handler=_run_acquisition)
 
 
 def run_cli(args):
@@ -1258,13 +1308,7 @@ def _run_daq(args, port):
             body["device"] = args.device
         if hasattr(args, "changes"):  # apply: no pairs pushes the saved settings
             body["settings"] = dict(args.changes or {})
-        if args.daq_verb == "approve":
-            body["confirm"] = bool(args.yes)
-        if getattr(args, "volts", None) is not None:
-            body["volts"] = args.volts
-        if getattr(args, "camera", None) is not None:
-            body["camera"] = args.camera
-        if args.daq_verb == "tune":
+        if args.daq_verb == "piezo":
             body["on"] = args.state == "on"
         _, payload = request(port, "POST", "/daq", body)
     if args.json:
@@ -1272,11 +1316,8 @@ def _run_daq(args, port):
         return 0
     if args.daq_verb:
         result = payload.get("result") or {}
-        if args.daq_verb == "checklist" and result.get("items"):
-            print("Safety checklist, now on the app's screen:")
-            for number, item in enumerate(result["items"], 1):
-                print(f"  {number}. {item}")
-            print("Check each one, then: espi_live control daq approve --yes")
+        if args.daq_verb == "piezo" and result.get("text"):
+            print(result["text"])
         elif result:
             print("; ".join(f"{key}: {value}" for key, value in result.items()))
         else:
@@ -1292,19 +1333,50 @@ def _run_daq(args, port):
     print(f"NI DAQ: {device['label']}"
           + ("" if daq_status.get("active") else "  (idle)"))
     print(f"Outputs: {daq_status.get('summary', '')}")
-    print("Safety checklist: "
-          + ("ticked off for this connection" if daq_status.get("checklist_done")
-             else "not ticked off; apply needs it (daq checklist, then daq approve --yes)")
-          + ("; a checklist is on the app's screen" if daq_status.get("checklist_pending")
-             else ""))
+    piezo = daq_status.get("piezo") or {}
+    if piezo.get("text"):
+        print(piezo["text"])
     applied = daq_status.get("settings")
     if applied:
         for key, value in applied.items():
             print(f"{key} = {value}")
     else:
         print("settings: none applied since connecting or zeroing")
-    tuning = daq_status.get("tuning") or {}
-    if tuning.get("on") or tuning.get("note"):
-        print(f"auto-tune: {'on' if tuning.get('on') else 'off'}"
-              + (f" ({tuning['note']})" if tuning.get("note") else ""))
+    return 0
+
+
+def _run_acquisition(args, port):
+    """Show the shared frame rate and frame buffers, or run one acquisition action.
+
+    Args: args carries acquisition_verb, its arguments and --json; port is
+        the server port.
+    Returns: The exit code, 0, or 1 when the server refused.
+    """
+    verb = args.acquisition_verb
+    if not verb:
+        _, payload = request(port, "GET", "/acquisition")
+    else:
+        body = {"action": verb}
+        if verb == "rate":
+            body["fps"] = args.fps
+        elif verb == "buffer":
+            body["size"] = args.size
+        _, reply = request(port, "POST", "/acquisition", body)
+        payload = reply["result"]
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    shared = payload.get("shared_fps")
+    top = payload.get("ceiling_fps")
+    print("Shared frame rate: " + (f"{shared:.1f} fps" if shared else "none")
+          + (f" (camera max {top:.1f})" if top else ""))
+    print(payload["match"]["text"])
+    print(payload["frame_buffer"]["text"])
+    for item in payload.get("cameras", []):
+        camera_rate = item.get("camera_fps")
+        print(f"[{item['camera']}] {item['label']}: requested {item['requested_fps']:.1f}, "
+              f"camera {f'{camera_rate:.1f}' if camera_rate else '—'}, processed "
+              f"{item.get('processed_fps') or 0:.1f}, capacity "
+              f"{item.get('capacity_fps') or 0:.0f} fps, dropped {item.get('dropped', 0)}"
+              + ("" if item.get("synced") else " (own rate)"))
     return 0
